@@ -551,6 +551,7 @@ class Draft:
         duplicate._redo = list(self._redo)
         duplicate._transaction_depth = self._transaction_depth
         duplicate._transaction_before = copy.deepcopy(self._transaction_before, memo)
+        # Cached palette metadata is omitted; each copied draft rebuilds on first lookup.
         return duplicate
 
     def _snapshot(self):
@@ -666,9 +667,19 @@ class Draft:
         return ChangeReport(changed, tuple(path for path in paths if path in self._protected))
 
     def palette_color(self, key, anchor):
-        from .palette import palette_group
-        group = palette_group(self.registry, key)
-        if group is None or anchor not in group["paths"]:
+        from .palette import palette_groups
+        signature = (self.registry.build_hash,
+                     tuple((path, spec) for path, spec in self.registry.fields.items()),
+                     self.registry.editable_paths)
+        cached = getattr(self, "_palette_definitions", None)
+        if cached is None or cached[0] != signature:
+            cached = (signature, {
+                item["id"]: frozenset(item["paths"])
+                for item in palette_groups(self.registry) if "paths" in item
+            })
+            self._palette_definitions = cached
+        group = cached[1].get(key)
+        if group is None or anchor not in group:
             raise ValidationError("Invalid palette group or anchor")
         state = self._palette_rgb.get(key)
         return tuple(state[1] if state else self._baseline[anchor][:3])

@@ -2,7 +2,7 @@
 
 <p><strong>English</strong> · <a href="README.it.md">Italiano</a></p>
 
-Theme Studio edits Blender’s global theme. Version 0.5 offers a
+Theme Studio edits Blender’s global theme. Version 0.6.0 offers a
 **Workspace** choice in the add-on's properties under Preferences > Add-ons:
 
 - **N-panel**: full workspace in **3D View > N > Theme Studio**.
@@ -21,29 +21,66 @@ Blender’s separate tooltip-translation setting.
 
 ## Install
 
-Install the add-on ZIP from Blender’s **Install from Disk** option in Preferences,
-then enable Theme Studio. Do not install GitHub’s automatically generated source
-archive. See the [README](../../README.md#build-from-source) for source-build
-instructions.
+Install `theme_studio-0.6.0-extension.zip` through **Preferences → Get Extensions
+→ Install from Disk**, then enable Theme Studio. Finish active sessions and
+disable the legacy add-on before enabling the Extension; never enable both.
+Restart Blender after updating. Add-on preferences do not automatically migrate
+to the new package identity; review workspace, library and navigation settings.
+Existing CONFIG-backed data locations are preserved.
+
+Do not install GitHub's automatically generated source archive. See the
+[README](../../README.md#build-from-source) for building and
+[migration](../../README.md#migrating-from-the-legacy-add-on). Updated screenshots
+will follow; old repository captures are historical.
 
 ## Edit a theme
 
-This guide describes v0.5. Upgrade older installed versions to use this workflow.
-The experimental picker is shelved and inactive.
+This guide describes 0.6.0. The published 0.5.0 legacy ZIP lacks the new Manager
+and controls. The experimental picker remains shelved and inactive.
 
 1. Choose a Blender theme from the menu at the top, then choose **Start editing**.
    Selecting another theme during editing first resolves the current session.
    Theme Studio captures the original theme and disables
    text shadows in the new editable copy. Other values remain unchanged until
    you edit them; the original text shadows remain restorable.
+   Manage Themes opens a floating manager over an existing 3D View. Select a
+   thumbnail to inspect it; choose Apply explicitly to apply it. Selection alone
+   never changes the theme. Closing the Manager does not discard native editing.
 2. Use **Theme** for common color groups, **3D View** for viewport colors, and
    **Details** for individual fields organized by category and context.
 3. Changes update the theme live. RGBA fields expose alpha; RGB fields do not
    provide an editable alpha channel.
-4. Use Theme Studio’s undo and redo controls to review edits during the session.
-5. Open **Finish…**, choose **Update existing theme** or **Save as new** when
+4. Use Theme Studio’s **Undo** and **Redo** history controls to review edits during
+   the session. Blender’s **Ctrl+Z** does not undo changes in the live Theme Studio
+   preview.
+5. Open **Finish**, choose **Update existing theme** or **Save as new** when
    available, and confirm **Save and finish**. Use **Save Theme Studio Project…** separately to
    preserve editable project metadata without ending editing.
+
+**Utility row:** In the Hybrid N-panel, **Full Workspace** sits beside **Settings**;
+**GitHub** provides the project link. The Extension does not include the old
+Support placeholder. Add-on settings independently control the topbar icon and
+Edit → Themes entry; both default to visible. Hiding them does not remove
+workspace access.
+
+### Manage Themes
+
+Use search, favorites, tags and sorting to browse local themes. The same tag and
+favorite state is shared between cards and Details. Tags do not change XML.
+Apply is explicit; selecting a card or opening Details never establishes that
+the theme is applied. The applied indicator relies on acknowledged native Apply.
+
+Import adds a validated XML preset without applying it. Export copies the
+selected source XML, not the current live theme. Duplicate creates an independent
+numbered preset. Delete requires confirmation; deleting a verified paired library
+copy is a separate optional choice. Built-in/protected sources remain guarded.
+Right-click exposes the same relevant actions. Edit Theme starts reversible
+editing only after the current session has ended.
+
+Sync explicitly pairs personal presets with a selected configured library.
+Review its library confirmation before proceeding. Import alone does not create
+a pair. Guarded paired saves and pending work handle unavailable destinations;
+conflicting/stale files require attention rather than silent replacement.
 
 Theme Studio profiles are JSON files, not Blender’s native XML presets. Profile
 compatibility is checked against the catalog and Blender build identity. Do not
@@ -51,14 +88,14 @@ change a profile’s identity to force it to load on a different build.
 
 ### Save and load native Blender themes
 
-> Available in v0.5; older v0.4.0 ZIPs do not include this workflow.
 > Saving a theme does not save all Blender preferences.
 
-In Theme Studio's add-on properties, use **Choose Existing Asset Library** to
-select a library already configured in Blender. Selection creates no files.
-Theme Studio does not register or change asset libraries for you.
+In Theme Studio's add-on properties, optionally choose an existing Blender Asset
+Library. Selection creates no files. Theme Studio does not register or change
+asset libraries for you. Remove the selection to save only to Blender's user theme
+preset directory, where Blender discovers themes.
 
-**Finish…** contains the save mode, theme name and library in one dialog.
+**Finish** contains the save mode, theme name and library in one dialog.
 The native-style library dropdown shows configured library names, not paths.
 For a verified user theme, **Update existing theme** keeps its original name and
 requires consent before replacement. **Save as new** requires a different name
@@ -66,10 +103,10 @@ from the source theme. If the original library is unknown, choose a configured
 library; Update is offered only if the original file association can be verified.
 Otherwise use Save as new. Built-in or uncertain origins are not Update targets.
 
-**Save and finish** writes native theme XML
-under the selected library's lowercase `themes` folder, creating that folder
-only when saving, and also writes a user preset for Blender's Themes selector.
-Both files must be saved before editing ends. The saved appearance stays active.
+**Save and finish** writes native theme XML to Blender's user theme preset directory.
+When a library is selected, it also writes a copy under that library's lowercase
+`themes` folder, creating the folder only when saving. Editing ends only after all
+selected files are saved. The saved appearance stays active.
 If saving fails, editing remains open; if files were saved but session closure
 fails, the message identifies saved files and the still-open session.
 
@@ -137,7 +174,14 @@ automatically forced to a contrasting color; contrast warnings remain advisory.
 New-copy defaults disable only text shadows for controls, panel titles and
 tooltips. Profile loading preserves saved values. You can re-enable text shadows
 in Details; menu/popup shadows, emboss, gradients and font metrics remain
-independent. There is no dedicated coordinated effects section yet.
+independent. **Interface Style** groups Shape, Control Shading, Shadows, Icons,
+Text, State Blending and Transparency Checker. Linked shading preserves mixed
+values until an explicit edit and skips protected fields. Disabling shading
+does not erase its saved shade values.
+
+**Viewport Elements** wraps nine focused viewport groups, with Background above
+them. Face/edge mode selection colors and the shared active-element color follow
+Blender's native ownership; they are not independent colors for every mode.
 
 Some visible effects are native Blender limits: the circular HSV-wheel outline
 ignores its stored alpha. Transparent menu backgrounds can also depend on region
@@ -146,12 +190,12 @@ for arbitrary scenes or translucent surfaces.
 
 ## Finish a session
 
-- In **Finish…**, expand **Other finish choices** for the alternatives to saving.
-- **Restore starting theme and discard changes** attempts to restore fields still owned by the session.
-  Detected external changes are preserved and reported.
-- **Keep live theme and finish without saving** keeps the live theme and closes the
-  session without immediately saving preferences. Blender’s auto-save may save
-  them later if it is enabled.
+- Use **Compare**, direct **Discard** (X icon), or **Finish** in the session row.
+- **Discard** asks for confirmation when changes can be lost, then attempts to
+  restore fields still owned by the session. Detected external changes are
+  preserved and reported.
+- **Finish** saves and ends editing, or closes an unchanged session. It has no
+  internal Keep/Discard alternatives. Cancel/Escape dismisses only its dialog.
 - **Save all preferences…** explicitly saves all Blender preferences, not only
   the theme.
 

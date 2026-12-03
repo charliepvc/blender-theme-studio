@@ -45,15 +45,12 @@ def _reject_reparse_components(path: Path) -> None:
             raise ValueError(f"Reparse point not allowed: {current}")
 
 
-def theme_output_paths(library_root: Path, preset_root: Path, stem: str) -> tuple[Path, ...]:
+def theme_output_paths(library_root: Path | None, preset_root: Path, stem: str) -> tuple[Path, ...]:
     """Plan canonical, deduplicated XML destinations without creating folders."""
     validate_theme_name(stem, stem)
-    library = _canonical(Path(library_root))
     presets = _canonical(Path(preset_root))
-    destinations = (
-        _canonical(library / "themes" / f"{stem}.xml"),
-        _canonical(presets / f"{stem}.xml"),
-    )
+    destinations = ((_canonical(Path(library_root) / "themes" / f"{stem}.xml"),)
+                    if library_root is not None else ()) + (_canonical(presets / f"{stem}.xml"),)
     for path in destinations:
         _reject_reparse_components(path)
     return tuple(dict.fromkeys(destinations))
@@ -66,6 +63,64 @@ def _read_expected(path: Path, expected: bytes | None) -> None:
         actual = None
     if actual != expected:
         raise FileExistsError(f"Destination changed since confirmation: {path}")
+
+
+def rename_theme_file(source: Path, stem: str, *, expected_bytes: bytes) -> Path:
+    """Rename one confirmed XML file without replacing an existing destination."""
+    source = Path(source)
+    _reject_reparse_components(Path(os.path.abspath(os.fspath(source))))
+    source = _canonical(source)
+    if source.suffix.casefold() != ".xml":
+        raise ValueError(f"Not a native theme XML preset: {source}")
+    destination_stem = validate_theme_name(stem, stem)
+    destination = source.with_name(f"{destination_stem}.xml")
+    _reject_reparse_components(destination)
+    if source == destination:
+        raise ValueError("New theme name must differ from current name")
+    if source.read_bytes() != expected_bytes:
+        raise FileExistsError(f"Source changed since confirmation: {source}")
+    if destination.exists():
+        raise FileExistsError(f"Theme rename destination already exists: {destination}")
+    os.link(source, destination)
+    try:
+        _read_expected(destination, expected_bytes)
+        _reject_reparse_components(Path(os.path.abspath(os.fspath(source))))
+        _read_expected(source, expected_bytes)
+        source.unlink()
+    except Exception:
+        if destination.exists() and destination.read_bytes() == expected_bytes:
+            destination.unlink()
+        raise
+    return destination
+
+
+def delete_theme_files(paths, *, expected: dict[Path, bytes]) -> tuple[Path, ...]:
+    """Delete only confirmed canonical files that still contain approved bytes."""
+    raw_paths = tuple(Path(path) for path in paths)
+    for path in raw_paths:
+        _reject_reparse_components(Path(os.path.abspath(os.fspath(path))))
+    targets = tuple(dict.fromkeys(_canonical(path) for path in raw_paths))
+    for path in expected:
+        _reject_reparse_components(Path(os.path.abspath(os.fspath(path))))
+    expected_by_path = {_canonical(Path(path)): value for path, value in expected.items()}
+    if len(targets) != len(raw_paths) or not targets or set(targets) != set(expected_by_path):
+        raise ValueError("Expected-byte map must match theme deletion paths")
+    for target in targets:
+        _reject_reparse_components(target)
+        _read_expected(target, expected_by_path[target])
+        if expected_by_path[target] is None:
+            raise ValueError("Cannot delete a path without confirmed bytes")
+    deleted = []
+    try:
+        for target in targets:
+            _reject_reparse_components(target)
+            _read_expected(target, expected_by_path[target])
+            # Byte verification cannot make pathname unlink atomic against concurrent replacement.
+            target.unlink()
+            deleted.append(target)
+    except Exception as error:
+        raise OSError(f"Failed to delete theme files: {error}; deleted: {', '.join(map(str, deleted))}") from error
+    return tuple(deleted)
 
 
 def _stage(path: Path, xml: bytes) -> Path:

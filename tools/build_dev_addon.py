@@ -7,7 +7,28 @@ import zipfile
 from pathlib import Path
 
 
-REQUIRED_FILES = ("__init__.py", "blender_backend.py", "catalog.json", "catalog-5.2.1.json", "contrast.py", "core.py", "labels.py", "native_theme_files.py", "native_themes.py", "palette.py", "picking.py", "preferences.py", "translations.py", "ui.py")
+REQUIRED_FILES = (
+    "__init__.py", "blender_backend.py", "browser_data.py",
+    "browser_preview.py", "catalog.json", "catalog-5.2.1.json",
+    "contrast.py", "core.py", "labels.py", "manager_card.py",
+    "manager_applied.py", "manager_composition.py", "manager_details.py", "manager_favorites.py",
+    "manager_grid.py", "manager_runtime.py", "manager_sidebar.py",
+    "manager_theme_actions.py",
+    "manager_surface.py", "manager_tags.py", "manager_toolbar.py",
+    "manager_viewport.py", "native_theme_files.py", "native_themes.py",
+    "palette.py", "picking.py", "preferences.py",
+    "preview_defaults/theme_preview_defaults_5_2.json",
+    "preview_defaults/theme_preview_defaults_5_3.json",
+    "theme_manager.py", "theme_previews.py",
+    "theme_sync.py", "theme_sync_batch.py", "translations.py", "ui.py",
+    "assets/README.md",
+    "assets/line01/README.md", "assets/line01/CC0-1.0.txt",
+    *(f"assets/line01/{name}.png" for name in (
+        "star", "star-filled", "check", "chevron-left", "chevron-right",
+        "chevron-down", "search", "filter", "sort", "close", "plus",
+        "upload", "download", "copy", "trash", "grid", "clock", "tag",
+        "folder", "settings")),
+)
 
 
 def build_archive(source, output):

@@ -8,9 +8,11 @@ removing controls/handlers so cancellation can be retried.
 
 import copy
 import hashlib
+import importlib
 import json
 import math
 from pathlib import Path
+import sys
 import traceback
 import uuid
 
@@ -28,7 +30,11 @@ from .blender_backend import BlenderBackend
 from .core import ApplyError, ConflictError, Draft, MAX_DOCUMENT_BYTES, Profile, Session, ValidationError, _reject_constant, _unique_object, archive_recovery, classify_recovery, execute_recovery, is_archived_recovery, load_catalog, load_profile, parse_recovery, plan_recovery, read_document, save_profile
 from .preferences import verify_saved_preferences
 from . import native_themes
-from .palette import detail_categories, palette_groups, roundness_paths, viewport_background_paths
+from . import theme_manager
+from .palette import (
+    control_shading_paths, detail_categories, global_effect_groups, palette_groups,
+    roundness_paths, viewport_background_paths, viewport_edit_mode_fields,
+)
 from .picking import resolve_target
 from .labels import field_label
 from .contrast import analyze_contrast
@@ -68,11 +74,14 @@ _theme_identity_unknown = False
 _failed_action = ""
 _start_failed = False
 _palette_map = ()
+_contrast_cache = None
 _viewport_group = None
 _detail_map = ()
 _palette_keys = ()
 _palette_alpha_keys = ()
 _roundness_paths = ()
+_control_shading_paths = {}
+_effect_groups = ()
 _detail_items = ()
 _detail_context_items = ()
 _detail_context_labels = {}
@@ -91,6 +100,101 @@ _recovery_records = ()
 _recovery_filenames = ()
 _native_save_plans = {}
 _native_enum_item_refs = {}
+
+
+def _registered_native_file_ops():
+    operator_type = getattr(
+        getattr(bpy, "types", None),
+        "THEME_STUDIO_OT_load_native_theme", None)
+    module_name = getattr(operator_type, "__module__", None)
+    module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+    adapter = getattr(module, "native_themes", None)
+    required = (
+        "import_theme_xml", "plan_selected_theme_export",
+        "export_selected_theme")
+    if not all(callable(getattr(adapter, name, None)) for name in required):
+        raise RuntimeError(iface(
+            "Update Theme Studio to use manager import and export."))
+    return adapter
+
+
+def _registered_manager_theme_actions():
+    operator_type = getattr(
+        getattr(bpy, "types", None),
+        "THEME_STUDIO_OT_load_native_theme", None)
+    module_name = getattr(operator_type, "__module__", None)
+    if not isinstance(module_name, str) or "." not in module_name:
+        raise RuntimeError(iface(
+            "Update Theme Studio to use manager Duplicate and Delete."))
+    package = module_name.rpartition(".")[0]
+    try:
+        actions = importlib.import_module(f"{package}.manager_theme_actions")
+    except Exception as exc:
+        raise RuntimeError(iface(
+            "Update Theme Studio to use manager Duplicate and Delete.")) from exc
+    if not all(callable(getattr(actions, name, None)) for name in (
+            "duplicate_theme", "plan_delete_theme", "delete_theme")):
+        raise RuntimeError(iface(
+            "Update Theme Studio to use manager Duplicate and Delete."))
+    return actions
+
+
+def _manager_runtime_for_picker(operator):
+    module_name = getattr(operator, "manager_runtime_module", "")
+    if module_name == "":
+        return theme_manager.manager_runtime
+    if not isinstance(module_name, str):
+        raise RuntimeError(iface("Theme Manager runtime is unavailable."))
+    module = sys.modules.get(module_name)
+    surface_name = f"{module_name.rpartition('.')[0]}.manager_surface"
+    surface = sys.modules.get(surface_name)
+    required = (
+        "suspend_surface_input", "resume_surface_input",
+        "refresh_surface_after_import")
+    if (not module_name.endswith(".manager_runtime")
+            or module is None or getattr(module, "__name__", None) != module_name
+            or surface is None
+            or getattr(surface, "__name__", None) != surface_name
+            or getattr(module, "_surface", None) is not surface
+            or not all(callable(getattr(module, name, None))
+                       for name in required)):
+        raise RuntimeError(iface("Theme Manager runtime is unavailable."))
+    return module
+
+
+def _release_manager_file_picker(operator):
+    runtime_token = getattr(operator, "_manager_surface_token", None)
+    if runtime_token is not None:
+        operator._manager_surface_token = None
+        runtime = getattr(operator, "_manager_runtime_owner", None)
+        if runtime is not None:
+            try:
+                runtime.resume_surface_input(runtime_token)
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
+
+
+def _begin_manager_file_picker(operator):
+    runtime = _manager_runtime_for_picker(operator)
+    operator._manager_runtime_owner = runtime
+    operator._manager_surface_token = runtime.suspend_surface_input()
+
+
+def _refresh_manager_gallery(operator, context, filepath):
+    runtime = getattr(operator, "_manager_runtime_owner", None)
+    runtime_token = getattr(operator, "_manager_surface_token", None)
+    return (
+        runtime.refresh_surface_after_import(
+            context, filepath, runtime_token)
+        if runtime is not None and runtime_token is not None else False)
+
+
+def _refresh_manager_after_delete(operator, context):
+    runtime = getattr(operator, "_manager_runtime_owner", None)
+    runtime_token = getattr(operator, "_manager_surface_token", None)
+    refresh = getattr(runtime, "refresh_surface_after_delete", None)
+    return refresh(context, runtime_token) if (
+        callable(refresh) and runtime_token is not None) else False
 
 
 _OWNER_NAMES = {
@@ -133,6 +237,22 @@ _LABELS = {
     "view_3d.object_selected": "Objects · Selected",
     "view_3d.object_active": "Objects · Active",
     "view_3d.vertex_size": "Vertices · Size",
+}
+_EDIT_MODE_LABELS = {
+    "view_3d.face": "Unselected",
+    "view_3d.face_select": "Selected",
+    "view_3d.face_mode_select": "Selected in Face Mode",
+    "view_3d.edge_select": "Selected",
+    "view_3d.edge_mode_select": "Selected in Edge Mode",
+    "view_3d.edge_width": "Thickness",
+    "view_3d.vertex": "Unselected",
+    "view_3d.vertex_select": "Selected",
+    "view_3d.vertex_size": "Size",
+    "view_3d.editmesh_active": "Active",
+    "view_3d.wire": "Object Wireframe",
+    "view_3d.wire_edit": "Edit Mode Wireframe",
+    "view_3d.face_front": "Front (outside)",
+    "view_3d.face_back": "Back (inside)",
 }
 
 _FIELD_NAMES = {
@@ -350,6 +470,12 @@ def _flush_colors(session=None, *, timer_fired=False):
                         if path not in draft.protected and value != draft.value(path):
                             draft.set(path, value)
                             draft.protect(path, False)
+                elif intent[0] == "linked_effect":
+                    _, paths, value = intent
+                    for path in paths:
+                        if path not in draft.protected and value != draft.value(path):
+                            draft.set(path, value)
+                            draft.protect(path, False)
                 elif intent[0] == "alpha":
                     _, path, alpha = intent
                     if abs(draft.value(path)[3] - alpha) > 1e-6:
@@ -520,6 +646,10 @@ def _redraw():
                 area.tag_redraw()
 
 
+def _navigation_visibility_changed(_self, _context):
+    _redraw()
+
+
 def _message_text(message):
     if not isinstance(message, tuple):
         return iface(message)
@@ -599,7 +729,7 @@ def _stage_new_copy_text_shadows(draft):
 
 
 def _close_session(action):
-    global _session, _completion, _preview_values, _comparing
+    global _session, _completion, _preview_values, _comparing, _contrast_cache
     session = _require_session(allow_faulted=action == "cancel")
     if action == "cancel":
         _discard_colors()
@@ -609,6 +739,7 @@ def _close_session(action):
     # Never clear ownership on an exception or leave an active faulted session.
     if not session.active:
         _session = None
+        _contrast_cache = None
         _preview_values, _comparing = None, False
         _clear_native_save_plans()
         if _theme_result and _theme_result["kind"] == "export":
@@ -707,6 +838,18 @@ def _populate_detail_fields(state):
     for path in paths:
         item = state.detail_fields.add()
         item.path, item.label = path, _label(path, translate=False)
+    _ensure_detail_disclosures(state)
+
+
+def _ensure_detail_disclosures(state):
+    existing = {item.group for item in state.detail_disclosures}
+    registry = get_registry()
+    for field in state.detail_fields:
+        group = registry.fields[field.path].group
+        if group not in existing:
+            disclosure = state.detail_disclosures.add()
+            disclosure.group = group
+            existing.add(group)
 
 
 def _detail_changed(self, context):
@@ -741,7 +884,8 @@ def _palette_property(group):
         if session is None:
             return (0.0, 0.0, 0.0, 1.0) if has_alpha else (0.0, 0.0, 0.0)
         pending = _pending_color_value(("palette", group["id"]))
-        rgb = pending if pending is not None else session.draft.palette_color(group["id"], group["anchor"])
+        rgb = pending if pending is not None else session.draft.palette_color(
+            group["id"], group["anchor"])
         if not has_alpha:
             return rgb
         opacity = _pending_color_value(("palette_alpha", group["id"]))
@@ -826,6 +970,37 @@ def _roundness_property(paths):
                          get=get, set=set, options={"SKIP_SAVE"})
 
 
+def _linked_effect_property(key, paths, spec):
+    pending_key = ("linked_effect", key)
+
+    def get(_self):
+        session = get_session()
+        if session is None or not paths:
+            return False if spec.kind == "BOOLEAN" else 0
+        pending = _pending_color_value(pending_key)
+        if pending is not None:
+            return pending
+        path = next((path for path in paths if path not in session.draft.protected), paths[0])
+        return session.draft.value(path)
+
+    def set(_self, value):
+        try:
+            session = _require_session()
+            if _comparing:
+                _restore_draft(session)
+                session = _require_session()
+            _stage_color(pending_key, ("linked_effect", paths, value), session)
+        except Exception as exc:
+            _error(exc)
+
+    labels = {"show_shaded": "Shading", "shadetop": "Top Shade", "shadedown": "Bottom Shade"}
+    property_args = dict(name=iface(labels[key]), translation_context=CONTEXT,
+                         get=get, set=set, options={"SKIP_SAVE"})
+    if spec.kind == "BOOLEAN":
+        return BoolProperty(**property_args)
+    return IntProperty(min=spec.minimum, max=spec.maximum, **property_args)
+
+
 _PALETTE_LABELS = {"backgrounds": "Backgrounds", "surfaces": "Surfaces", "text": "Text",
                    "accents": "Accents", "selection": "Selection", "borders": "Borders"}
 _PALETTE_DESCRIPTIONS = {
@@ -840,14 +1015,65 @@ _DETAIL_LABELS = {"surfaces": "Surfaces", "text": "Text", "states": "States",
                   "borders": "Borders", "symbols": "Symbols", "guides": "Guides and Grids",
                   "geometry": "Geometry", "connections": "Connections", "typography": "Typography"}
 _DETAIL_GROUP_LABELS = {
-    "canvas": "Backgrounds", "panels": "Panels", "controls": "Controls", "editor": "Editor",
-    "headers": "Headers", "viewport_grid": "3D View Grids", "node_grid": "Node Grid",
-    "node_wires": "Node Wires", "curve_handles": "Curve Handles", "curve_vertices": "Curve Vertices",
-    "mesh_markers": "Mesh Markers", "mesh_topology": "Mesh Topology", "axes": "Axes",
-    "gizmos": "Gizmos", "viewport_overlays": "3D View Overlays", "object_selection": "Object Selection",
-    "mesh_selection": "Mesh Selection", "node_selection": "Node Selection", "outliner_selection": "Outliner Selection",
-    "sequence_selection": "Sequencer Selection", "control_indicators": "Control Indicators",
-    "animation_time": "Animation Time", "keyframes": "Keyframes",
+    "borders.controls": "Control Borders", "borders.keyframes": "Keyframe Borders",
+    "borders.nodes": "Node Borders", "borders.regions": "Editor and Panel Borders",
+    "connections.node_wires": "Node Wires",
+    "geometry.bone_color_policy": "Bone Color Rules", "geometry.controls": "Control Shading",
+    "geometry.curve_handles": "Curve Handle Size", "geometry.curve_vertices": "Curve Vertex Size",
+    "geometry.grease_pencil": "Grease Pencil Vertex Size", "geometry.icons": "Icon Appearance",
+    "geometry.keyframes": "Keyframe Scale", "geometry.mesh_markers": "Mesh Marker Sizes",
+    "geometry.node_grid": "Node Grid Levels", "geometry.node_wires": "Node Wire Settings",
+    "geometry.regions": "Editor and Panel Shape", "geometry.shadows": "Menu Shadows and Widget Emboss",
+    "geometry.state_blending": "State Blending", "geometry.transparency_checker": "Transparency Checker Size",
+    "geometry.uv_markers": "UV Marker Sizes", "geometry.viewport_background": "Viewport Background Type",
+    "geometry.viewport_grid": "Viewport Grid Brightness",
+    "guides.animation_time": "Timeline Ranges", "guides.axes": "Axis Guides",
+    "guides.curve_handles": "Curve Handle Colors", "guides.curve_vertices": "Curve Vertex Colors",
+    "guides.editor_grid": "Editor Grids", "guides.gizmos": "Gizmo Colors",
+    "guides.grease_pencil": "Grease Pencil Guides", "guides.measurements": "Measurement Labels",
+    "guides.mesh_normals": "Mesh Normals", "guides.mesh_topology": "Mesh Topology Guides",
+    "guides.motion_paths": "Motion Paths", "guides.node_grid": "Node Grid",
+    "guides.rigging": "Rigging Guides", "guides.scene_objects": "Scene Object Guides",
+    "guides.simulation": "Simulation Frames", "guides.surface_curves": "Surface Curves",
+    "guides.time_markers": "Timeline Markers", "guides.tracking_markers": "Tracking Markers",
+    "guides.tracking_paths": "Tracking Paths", "guides.uv_stitching": "UV Stitching Guides",
+    "guides.uv_topology": "UV Topology Guides", "guides.viewport_grid": "Viewport Grid Lines",
+    "guides.viewport_overlays": "Viewport Overlays",
+    "states.animation": "Animation States", "states.control_selection": "Control Selection",
+    "states.feedback": "Feedback States", "states.file_selection": "File Selection",
+    "states.log_selection": "Log Selection", "states.mesh_selection": "Mesh Selection",
+    "states.nla_tweak": "NLA Tweak States", "states.node_selection": "Node Selection",
+    "states.object_selection": "Object Selection", "states.outliner_selection": "Outliner Selection",
+    "states.panel_activity": "Active Panel", "states.search_match": "Search Matches",
+    "states.sequence_selection": "Sequencer Selection", "states.text_selection": "Text Selection",
+    "states.uv_selection": "UV Selection",
+    "surfaces.alternate_rows": "Alternate Row Backgrounds", "surfaces.animation_channels": "Animation Channels",
+    "surfaces.animation_summary": "Animation Summary", "surfaces.asset_shelf": "Asset Shelf",
+    "surfaces.canvas": "Editor Backgrounds", "surfaces.channels": "Channel Background",
+    "surfaces.code_gutter": "Code Gutter Background", "surfaces.controls": "Control Surfaces",
+    "surfaces.headers": "Headers", "surfaces.log_levels": "Log Icon Backgrounds",
+    "surfaces.media_preview": "Media Preview Background", "surfaces.metadata": "Metadata Background",
+    "surfaces.node_body": "Node Body", "surfaces.node_frames": "Node Frames",
+    "surfaces.panels": "Panels and Sidebars", "surfaces.scopes": "Scope Background",
+    "surfaces.scrubbing": "Timeline Scrubbing Background", "surfaces.sidebars": "Sidebar Backgrounds",
+    "surfaces.transparency_checker": "Transparency Checker Colors",
+    "surfaces.viewport_gradient": "Viewport Gradient", "surfaces.viewport_masks": "Camera and Clipping",
+    "symbols.bone_sets": "Bone Color Sets", "symbols.categories": "Category Colors",
+    "symbols.collection_tags": "Collection Tag Colors", "symbols.control_indicators": "Control Item Colors",
+    "symbols.face_orientation": "Face Orientation Colors", "symbols.interpolation": "Interpolation Colors",
+    "symbols.keyframe_types": "Keyframe Type Colors", "symbols.mesh_attributes": "Mesh Attribute Colors",
+    "symbols.nla_strips": "NLA Strip Colors", "symbols.node_categories": "Node Category Colors",
+    "symbols.node_zones": "Node Zone Colors", "symbols.sequence_strips": "Sequencer Strip Colors",
+    "symbols.state": "Auto Keying Indicator", "symbols.strip_tags": "Strip Tag Colors",
+    "symbols.syntax": "Syntax Colors",
+    "text.caret": "Text Cursor", "text.channels": "Channel Text", "text.code_gutter": "Line Numbers",
+    "text.console": "Console Text", "text.controls": "Control Text", "text.editor": "Editor Text",
+    "text.grease_pencil": "Grease Pencil Text", "text.header_highlights": "Header Text Highlights",
+    "text.headers": "Header Text", "text.hyperlinks": "Hyperlinks",
+    "text.log_levels": "Log and Status Text", "text.metadata": "Metadata Text",
+    "text.panels": "Panel Text", "text.scrubbing": "Timeline Text", "text.sequence": "Sequencer Text",
+    "text.titles": "Titles",
+    "typography.metrics": "Character Metrics", "typography.shadows": "Text Shadows",
 }
 
 
@@ -980,7 +1206,8 @@ def _visible_theme(session):
 
 def _capture_theme_origin(context):
     origin = {"path": "", "name": None, "user_owned": False,
-              "source_bytes": None, "library_path": "", "library_target": ""}
+              "source_bytes": None, "library_path": "", "library_target": "",
+              "pair_id": None, "pair_baseline": None}
     try:
         filepath = getattr(context.preferences.themes[0], "filepath", "")
     except Exception:
@@ -997,6 +1224,14 @@ def _capture_theme_origin(context):
         name, path, user_owned = preset
         origin.update(path=str(path), name=name, user_owned=user_owned)
         if not user_owned:
+            try:
+                library_path, store, pair = native_themes.lookup_theme_pair(context, path)
+            except Exception:
+                return {**origin, "pair_lookup_error": True}
+            if pair:
+                origin.update(source_bytes=path.read_bytes(), library_path=library_path,
+                              library_target=str(store._paths(pair)[0]), pair_id=pair["id"],
+                              pair_baseline=pair["sha256"])
             return origin
         native_themes.validate_native_preset(str(path))
         data = path.read_bytes()
@@ -1004,22 +1239,36 @@ def _capture_theme_origin(context):
         if path.read_bytes() != data:
             return origin
         origin["source_bytes"] = data
+        lookup = getattr(native_themes, "lookup_theme_pair", None)
+        try:
+            library_path, _store, pair = lookup(context, path) if lookup else ("", None, None)
+        except Exception:
+            return {**origin, "pair_lookup_error": True}
+        if pair is not None:
+            origin.update(library_path=library_path,
+                          library_target=str(_store._paths(pair)[0]),
+                          pair_id=pair["id"], pair_baseline=pair["sha256"])
         association = _native_theme_library_associations.get(str(path))
         if association and association["source_bytes"] == data:
             library = native_themes._canonical(Path(association["library_path"]))
             target = native_themes._canonical(Path(association["library_target"]))
             configured = any(native_themes._canonical(Path(candidate)) == library
                              for _name, candidate in native_themes.configured_libraries(context))
-            if (configured and target.parent == native_themes._canonical(library / "themes")
-                    and target.read_bytes() == data):
-                origin.update(library_path=str(library), library_target=str(target))
+            if configured and target.parent == native_themes._canonical(library / "themes"):
+                try:
+                    target_bytes = target.read_bytes()
+                except OSError:
+                    target_bytes = None
+                if target_bytes == data:
+                    origin.update(library_path=str(library), library_target=str(target))
     except Exception:
         return origin
     return origin
 
 
 def _verify_theme_source_library(context, origin, library_path, *, external=False):
-    if (external or _theme_identity_unknown or not origin or not origin.get("user_owned")
+    if (external or _theme_identity_unknown or not origin
+            or (not origin.get("user_owned") and not origin.get("pair_id"))
             or not origin.get("name") or not origin.get("source_bytes")):
         return None
     try:
@@ -1027,7 +1276,7 @@ def _verify_theme_source_library(context, origin, library_path, *, external=Fals
         discovered = next(((native_themes._canonical(Path(path)), owned)
                            for _name, path, owned in native_themes.native_theme_presets()
                            if native_themes._canonical(Path(path)) == source), None)
-        if discovered != (source, True):
+        if discovered is None or discovered[0] != source:
             return None
         native_themes.validate_native_preset(str(source))
         source_bytes = source.read_bytes()
@@ -1038,6 +1287,25 @@ def _verify_theme_source_library(context, origin, library_path, *, external=Fals
                          if native_themes._canonical(Path(path)) == native_themes._canonical(Path(library_path))), None)
         if selected is None:
             return None
+        if origin.get("pair_id"):
+            if discovered[1] != origin.get("user_owned"):
+                return None
+            pair_library, store, pair = native_themes.lookup_theme_pair(context, source)
+            if (pair is None or pair["id"] != origin["pair_id"]
+                    or native_themes._canonical(Path(pair_library)) != native_themes._canonical(Path(selected))
+                    or pair["sha256"] != origin.get("pair_baseline")
+                    or hashlib.sha256(source_bytes).hexdigest() != pair["sha256"]):
+                return None
+            if store.pending_pair(pair["id"]) is not None:
+                return None
+            plan = native_themes.plan_native_theme(
+                context, origin["name"], selected, pair_source=str(source))
+            paths = plan["paths"]
+            return {"library_path": str(native_themes._canonical(Path(selected))),
+                     "library_target": str(paths[0]), "source_path": str(source),
+                     "source_bytes": source_bytes, "normalized_name": plan["stem"],
+                     "pair_source": str(source), "pair_id": pair["id"],
+                     "pending": plan["pending"]}
         plan = native_themes.plan_native_theme(context, origin["name"], selected)
         target = native_themes._canonical(Path(plan["paths"][0]))
         library_themes = native_themes._canonical(Path(selected) / "themes")
@@ -1051,6 +1319,8 @@ def _verify_theme_source_library(context, origin, library_path, *, external=Fals
 
 
 def _remember_native_theme_library_association(context, paths, library_path):
+    if not library_path:
+        return
     try:
         library = native_themes._canonical(Path(_selected_native_library(context, library_path)))
         target = native_themes._canonical(Path(paths[0]))
@@ -1122,6 +1392,8 @@ def _draw_identity_status(layout, context, state, session):
                 _wrapped(layout, "Session ended. Blender preferences were saved.")
             else:
                 _wrapped(layout, "Session ended. Blender preferences were not saved.")
+            if _theme_result.get("sync_status") == "pending":
+                _wrapped(layout, "Theme saved to available location. Sync with other location is pending.")
         elif _theme_result["kind"] == "export":
             message = ("Theme copy exported. Editing session remains open." if
                        _theme_result["session_open"] else "Theme copy exported earlier.")
@@ -1129,11 +1401,12 @@ def _draw_identity_status(layout, context, state, session):
 
 
 def _reset_theme_status():
-    global _session_theme_path, _theme_source_origin, _theme_result, _theme_identity_unknown
+    global _session_theme_path, _theme_source_origin, _theme_result, _theme_identity_unknown, _contrast_cache
     _session_theme_path = ""
     _theme_source_origin = None
     _theme_result = None
     _theme_identity_unknown = False
+    _contrast_cache = None
 
 
 def _get_included(self):
@@ -1166,6 +1439,12 @@ class THEME_STUDIO_PG_target(bpy.types.PropertyGroup):
                            get=_get_included, set=_set_included, options={"SKIP_SAVE"})
 
 
+class THEME_STUDIO_PG_detail_disclosure(bpy.types.PropertyGroup):
+    bl_translation_context = "Theme Studio"
+    group: StringProperty(options={"SKIP_SAVE"})
+    expanded: BoolProperty(default=False, options={"SKIP_SAVE"})
+
+
 class THEME_STUDIO_PG_state(bpy.types.PropertyGroup):
     bl_translation_context = "Theme Studio"
     workspace_page: EnumProperty(name="View", translation_context=CONTEXT, items=(
@@ -1177,6 +1456,7 @@ class THEME_STUDIO_PG_state(bpy.types.PropertyGroup):
     detail_category: EnumProperty(name="Category", translation_context=CONTEXT, items=_detail_category_items, options={"SKIP_SAVE"}, update=_detail_changed)
     detail_context: EnumProperty(name="Context", translation_context=CONTEXT, items=_detail_context_items_callback, options={"SKIP_SAVE"}, update=_detail_context_changed)
     detail_fields: CollectionProperty(type=THEME_STUDIO_PG_target, translation_context=CONTEXT, options={"SKIP_SAVE"})
+    detail_disclosures: CollectionProperty(type=THEME_STUDIO_PG_detail_disclosure, options={"SKIP_SAVE"})
     detail_index: IntProperty(translation_context=CONTEXT, min=0, options={"SKIP_SAVE"})
     palette_focus: StringProperty(translation_context=CONTEXT, options={"SKIP_SAVE"})
     picker_active: BoolProperty(translation_context=CONTEXT, options={"SKIP_SAVE"})
@@ -1190,6 +1470,30 @@ class THEME_STUDIO_PG_state(bpy.types.PropertyGroup):
     contrast_details: BoolProperty(name="Contrast Details", translation_context=CONTEXT, options={"SKIP_SAVE"})
     show_safety_details: BoolProperty(name="Editing Details", translation_context=CONTEXT, options={"SKIP_SAVE"})
     show_recovery_details: BoolProperty(name="Technical Details", translation_context=CONTEXT, options={"SKIP_SAVE"})
+    show_viewport_headers: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_selection: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_guides: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_faces: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_edges: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_vertices: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_active: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_wireframes: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_orientation: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_interface_style: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_effect_shape: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_effect_shading: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_effect_shadows: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_effect_icons: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_effect_text: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_effect_blending: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_effect_checker: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_shadow_panel: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_shadow_widget: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_shadow_tooltip: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_text_panel: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_text_widget: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_text_tooltip: BoolProperty(default=False, options={"SKIP_SAVE"})
+    show_viewport_elements: BoolProperty(default=False, options={"SKIP_SAVE"})
 
 
 class _SessionAction:
@@ -1204,6 +1508,10 @@ class _SessionAction:
         global _failed_action
         try:
             session = get_session()
+            expected_session_path = getattr(self, "_expected_session_path", "")
+            if (expected_session_path and
+                    (session is None or str(session.recovery_path) != expected_session_path)):
+                raise RuntimeError(iface("The editing session changed. Reopen Discard before continuing."))
             if (session is not None and session._auto_save_owned and session.backend.get_auto_save()
                     and self._operator_id not in {"theme_studio.cancel", "theme_studio.finish"}):
                 raise RuntimeError(iface("Save on Exit changed during preview. Discard or resolve the setting before editing."))
@@ -1355,9 +1663,10 @@ class THEME_STUDIO_OT_cancel(_SessionAction, bpy.types.Operator):
     bl_translation_context = "Theme Studio"
     _operator_id = "theme_studio.cancel"
     bl_idname = "theme_studio.cancel"
-    bl_label = "Discard changes…"
+    bl_label = "Discard"
     bl_description = "Restore the initial theme, preserve external changes, and close work. Retry after errors."
     _discard_pending_colors = True
+    _expected_session_path: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, _context):
@@ -1366,12 +1675,16 @@ class THEME_STUDIO_OT_cancel(_SessionAction, bpy.types.Operator):
     def invoke(self, context, _event):
         session = get_session()
         if session and (session.faulted or not _theme_changed_or_pending(session)):
+            self._expected_session_path = ""
             return self.execute(context)
-        return context.window_manager.invoke_props_dialog(self, width=440)
+        self._expected_session_path = str(session.recovery_path) if session else ""
+        return context.window_manager.invoke_props_dialog(
+            self, width=440, confirm_text=iface("Discard"))
 
     def draw(self, _context):
-        _wrapped(self.layout, "Restore initial values for fields still owned by this session. "
-                  "External changes are preserved and reported. This closes the session; save a theme copy first to keep it.", width=440)
+        _wrapped(self.layout, "Discard all theme edits from this session and restore the theme to its starting appearance? "
+                  "External changes are preserved and reported.", width=440)
+        _wrapped(self.layout, "This closes editing. Save a copy first if you want to keep these changes.", width=440)
 
     def run(self, _context):
         _close_session("cancel")
@@ -1424,12 +1737,13 @@ def _validate_finish_source(origin):
         preset = next(((name, native_themes._canonical(Path(path)), owned)
                        for name, path, owned in native_themes.native_theme_presets()
                        if native_themes._canonical(Path(path)) == source), None)
-        if preset != (origin["name"], source, origin["user_owned"]):
+        if (preset is None or preset[0] != origin["name"] or preset[1] != source
+                or (preset[2] != origin["user_owned"] and not origin.get("pair_id"))):
             raise ValueError("Native theme source changed")
         source_bytes = origin.get("source_bytes")
         if source_bytes is None:
             return
-        if not origin["user_owned"]:
+        if not origin["user_owned"] and not origin.get("pair_id"):
             raise ValueError("Native theme source is not user-owned")
         native_themes.validate_native_preset(str(source))
         current = source.read_bytes()
@@ -1450,17 +1764,21 @@ def _validate_finish_save(context, name, save_mode, library_path, *, verified_ta
     origin = _theme_source_origin
     if expected_origin is not None and origin != expected_origin:
         raise RuntimeError(iface("The starting theme identity changed. Reopen Finish before saving."))
-    library_path = _selected_native_library(context, library_path)
     normalized_name = _finish_native_stem(name)
     external = _theme_identity(context, session)["external"]
     update_target = ""
+    association = {}
     if save_mode == "UPDATE":
+        library_path = _selected_native_library(context, library_path)
         if _theme_identity_unknown:
             raise RuntimeError(iface("The starting theme cannot be verified for an update."))
         _validate_finish_source(origin)
-        if external or not origin or not origin.get("user_owned") or not origin.get("source_bytes"):
+        if (external or not origin or not origin.get("source_bytes")
+                or (not origin.get("user_owned") and not origin.get("pair_id"))):
             raise RuntimeError(iface("This theme cannot be updated safely. Save as new instead."))
         association = _verify_theme_source_library(context, origin, library_path, external=external)
+        if not association and origin.get("pair_lookup_error"):
+            raise RuntimeError(iface("Theme pair information is invalid. Resolve it before saving."))
         if not association or association["library_target"] != verified_target:
             raise RuntimeError(iface("The update destination changed. Choose the library again."))
         if normalized_name.casefold() != association["normalized_name"].casefold():
@@ -1474,6 +1792,8 @@ def _validate_finish_save(context, name, save_mode, library_path, *, verified_ta
         raise RuntimeError(iface("Choose Update existing theme or Save as new."))
     return {"save_mode": save_mode, "name": name, "normalized_name": normalized_name,
             "library_path": library_path, "update_target": update_target,
+            "pair_source": association.get("pair_source") if save_mode == "UPDATE" else None,
+            "pending": association.get("pending", False) if save_mode == "UPDATE" else False,
             "source_origin": dict(origin) if origin else None, "session": session}
 
 
@@ -1530,10 +1850,10 @@ class THEME_STUDIO_OT_finish(_SessionAction, bpy.types.Operator):
     bl_translation_context = "Theme Studio"
     _operator_id = "theme_studio.finish"
     bl_idname = "theme_studio.finish"
-    bl_label = "Finish…"
+    bl_label = "Finish"
     action: EnumProperty(translation_context=CONTEXT, items=(
         ("SAVE", "", "Save the selected theme and finish editing"),
-        ("KEEP", "", "Keep the live theme and finish without saving"),
+        ("KEEP", "", "Close an unchanged editing session"),
         ("RETURN_LIVE", "", "Return to live theme without ending the session"),
     ), default="SAVE", options={"SKIP_SAVE"})
     name: StringProperty(name="Theme Name", translation_context=CONTEXT, default="", maxlen=80,
@@ -1547,7 +1867,6 @@ class THEME_STUDIO_OT_finish(_SessionAction, bpy.types.Operator):
                             options={"SKIP_SAVE"})
     update_available: BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     verified_update_target: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-    show_other_choices: BoolProperty(default=False, options={"SKIP_SAVE"})
 
     def invoke(self, context, _event):
         session = _require_session()
@@ -1569,9 +1888,7 @@ class THEME_STUDIO_OT_finish(_SessionAction, bpy.types.Operator):
                              native_themes._canonical(Path(associated_library))), "NONE")
             if selected != "NONE":
                 self.library_choice = selected
-        if self.update_available:
-            self.save_mode = "UPDATE"
-        elif source_name and _finish_native_stem(self.name).casefold() == _finish_native_stem(source_name).casefold():
+        if source_name and _finish_native_stem(self.name).casefold() == _finish_native_stem(source_name).casefold():
             self.name = source_name + " Copy"
         confirm_text = ("Return to live theme" if _comparing else
                         "Close without changes" if unchanged else "Save and finish")
@@ -1598,7 +1915,7 @@ class THEME_STUDIO_OT_finish(_SessionAction, bpy.types.Operator):
         layout.prop(self, "library_choice", text=iface("Save location"))
         library_path = _finish_library_path(self)
         if not library_path:
-            _wrapped(layout, "Choose a save location. Selecting the library with the verified original theme enables Update existing.", width=620)
+            _wrapped(layout, "This theme will be saved to Blender's user theme preset directory. Choose a library to also save a library copy.", width=620)
         elif not self.update_available:
             _wrapped(layout, "This theme will be saved as a new copy.", width=620)
             _wrapped(layout, "Choose its original library to enable Update existing, if Theme Studio can verify it.", width=620)
@@ -1606,20 +1923,9 @@ class THEME_STUDIO_OT_finish(_SessionAction, bpy.types.Operator):
             layout.label(text=iface("Theme name: {name}").format(name=_theme_source_origin["name"]))
         else:
             layout.prop(self, "name")
-        if library_path:
-            _wrapped(layout, "Saving this theme ends editing. Blender preferences are not saved.", width=620)
+        _wrapped(layout, "Saving this theme ends editing. Blender preferences are not saved.", width=620)
         if session.original_auto_save:
             _wrapped(layout, "Blender auto-save may save preferences later.", width=620)
-
-        disclosure = layout.row(align=True)
-        disclosure.prop(self, "show_other_choices", text=iface("Other finish choices"),
-                        icon="TRIA_DOWN" if self.show_other_choices else "TRIA_RIGHT", emboss=False)
-        if self.show_other_choices:
-            keep = layout.operator("theme_studio.finish", text=iface("Keep live theme and finish without saving"), icon="CHECKMARK")
-            keep.action = "KEEP"
-            if not unchanged:
-                layout.operator_context = "INVOKE_DEFAULT"
-                layout.operator("theme_studio.cancel", text=iface("Restore starting theme and discard changes"), icon="CANCEL")
 
     def run(self, _context):
         session = _require_session()
@@ -1633,8 +1939,6 @@ class THEME_STUDIO_OT_finish(_SessionAction, bpy.types.Operator):
             return
         if self.action == "SAVE":
             library_path = _finish_library_path(self)
-            if not library_path:
-                raise RuntimeError(iface("Select an existing asset library in Theme Studio add-on preferences."))
             request = _validate_finish_save(
                 _context, self.name, self.save_mode, library_path,
                 verified_target=self.verified_update_target)
@@ -1701,7 +2005,7 @@ class THEME_STUDIO_OT_undo(_SessionAction, bpy.types.Operator):
     bl_translation_context = "Theme Studio"
     bl_idname = "theme_studio.undo"
     bl_label = "Undo Change"
-    bl_description = "Reversibly undo the last live change"
+    bl_description = "Undo the last Theme Studio change. Blender Ctrl+Z does not undo this preview."
 
     def run(self, context):
         session = _require_session()
@@ -1722,6 +2026,7 @@ class THEME_STUDIO_OT_redo(_SessionAction, bpy.types.Operator):
     bl_translation_context = "Theme Studio"
     bl_idname = "theme_studio.redo"
     bl_label = "Redo Change"
+    bl_description = "Redo the last Theme Studio change. Blender Ctrl+Z does not undo this preview."
 
     def run(self, context):
         session = _require_session()
@@ -2028,7 +2333,7 @@ def _draw_status(layout, state):
 
 
 def _draw_field(layout, state, session, draft_rna, path, *, context_label=False, reset=False,
-                inclusion=None, group_id=""):
+                inclusion=None, group_id="", label=None):
     spec = get_registry().fields[path]
     protected = path in session.draft.protected
     column = layout.column(align=True)
@@ -2037,9 +2342,11 @@ def _draw_field(layout, state, session, draft_rna, path, *, context_label=False,
     color = draft_color_attribute(path)
     row = column.row(align=True)
     if color:
-        row.prop(draft_rna, color, text=_label(path), text_ctxt=CONTEXT, translate=False)
+        row.prop(draft_rna, color, text=iface(label) if label else _label(path),
+                 text_ctxt=CONTEXT, translate=False)
     else:
-        row.prop(draft_rna, draft_attribute(path), text=_label(path), text_ctxt=CONTEXT, translate=False)
+        row.prop(draft_rna, draft_attribute(path), text=iface(label) if label else _label(path),
+                 text_ctxt=CONTEXT, translate=False)
     if context_label or reset:
         op = row.operator("theme_studio.reset_field", text="", icon="LOOP_BACK")
         op.path = path
@@ -2085,33 +2392,144 @@ def _draw_palette(layout, state, session):
             opacities = [session.draft.value(path)[3] for path in _linked_rgba_paths(group["paths"], session.draft)]
             if opacities and max(opacities) - min(opacities) > 1e-6:
                 section.label(text="Different Alpha Values", icon="INFO", text_ctxt=CONTEXT)
-    _draw_roundness(layout, state, session)
+    _draw_effects(layout, state, session, bpy.context.window_manager.theme_studio_draft)
 
 
 def _draw_roundness(layout, state, session):
     if not _roundness_paths:
         return
-    box = layout.box()
-    box.label(text="Control Shape", icon="MOD_UVPROJECT", text_ctxt=CONTEXT)
-    row = box.row(align=True)
-    row.prop(bpy.context.window_manager.theme_studio_palette, "roundness_common", text="Roundness", text_ctxt=CONTEXT)
+    row = layout.row(align=True)
+    row.prop(bpy.context.window_manager.theme_studio_palette, "roundness_common",
+             text=iface("Control Roundness"), text_ctxt=CONTEXT)
     exceptions = sum(path in session.draft.protected for path in _roundness_paths)
     if exceptions:
         row.label(text=iface("{count} excluded").format(count=exceptions), icon="DECORATE", text_ctxt=CONTEXT)
-    values = {session.draft.value(path) for path in _roundness_paths}
+    values = {session.draft.value(path) for path in _roundness_paths
+              if path not in session.draft.protected}
     if len(values) > 1:
-        box.label(text=iface("Initial values differ; the slider makes them uniform."), icon="INFO", text_ctxt=CONTEXT)
+        layout.label(text=iface("Initial values differ; editing applies one value to included controls."),
+                     icon="INFO", text_ctxt=CONTEXT)
+
+
+def _draw_effect_fields(layout, state, session, draft_rna, paths, labels=None):
+    for path in paths:
+        _draw_field(layout, state, session, draft_rna, path, reset=True,
+                    label=labels.get(path) if labels else None)
+
+
+def _draw_linked_shading(layout, state, session, attribute):
+    paths = _control_shading_paths[attribute]
+    values = {session.draft.value(path) for path in paths if path not in session.draft.protected}
+    row = layout.row(align=True)
+    row.enabled = bool(paths) and any(path not in session.draft.protected for path in paths)
+    prop_id = {"show_shaded": "shading_enabled", "shadetop": "shading_top",
+               "shadedown": "shading_bottom"}[attribute]
+    row.prop(bpy.context.window_manager.theme_studio_palette, prop_id, text=iface({
+        "show_shaded": "Shading", "shadetop": "Top Shade", "shadedown": "Bottom Shade"
+    }[attribute]), text_ctxt=CONTEXT)
+    if len(values) > 1:
+        row.label(text=iface("Mixed"), icon="INFO", text_ctxt=CONTEXT)
+    excluded = sum(path in session.draft.protected for path in paths)
+    if excluded:
+        row.label(text=iface("{count} excluded").format(count=excluded),
+                  icon="DECORATE", text_ctxt=CONTEXT)
+
+
+def _draw_text_style_fields(layout, state, session, draft_rna, paths, style, disclosure,
+                            *, labels=None):
+    box = layout.box()
+    body = _draw_disclosure(box, state, disclosure, iface(style))
+    if body is not None:
+        _draw_effect_fields(body, state, session, draft_rna, paths, labels)
+
+
+def _draw_effects(layout, state, session, draft_rna):
+    groups = {group["id"]: group["paths"] for group in _effect_groups}
+    outer = layout.box()
+    outer_body = _draw_disclosure(outer, state, "show_interface_style", iface("Interface Style"))
+    if outer_body is None:
+        return
+
+    shape = outer_body.box()
+    body = _draw_disclosure(shape, state, "show_effect_shape", iface("Shape"))
+    if body is not None:
+        _draw_roundness(body, state, session)
+        _wrapped(body, "Panel Roundness changes panel corners, not control corners.")
+        panel_label = {path: "Panel Roundness" for path in groups["shape"]}
+        _draw_effect_fields(body, state, session, draft_rna, groups["shape"], panel_label)
+
+    shading = outer_body.box()
+    body = _draw_disclosure(shading, state, "show_effect_shading", iface("Control Shading"))
+    if body is not None:
+        for attribute in ("show_shaded", "shadetop", "shadedown"):
+            _draw_linked_shading(body, state, session, attribute)
+        _wrapped(body, "Top and bottom shade values adjust widget colors' RGB brightness.")
+        _wrapped(body, "Enabling or disabling shading preserves saved shade values.")
+        _wrapped(body, "Edits update included widget families; edit individual families in Details.")
+
+    shadows = outer_body.box()
+    body = _draw_disclosure(shadows, state, "show_effect_shadows", iface("Shadows"))
+    if body is not None:
+        shadow_paths = groups["shadows"]
+        menu_paths = tuple(path for path in shadow_paths if ".menu_shadow_" in path)
+        _draw_effect_fields(body, state, session, draft_rna, menu_paths)
+        emboss = tuple(path for path in shadow_paths if path.endswith(".widget_emboss"))
+        _draw_effect_fields(body, state, session, draft_rna, emboss)
+        for style, disclosure in (("Panel Title", "show_shadow_panel"),
+                                  ("Widget", "show_shadow_widget"),
+                                  ("Tooltip", "show_shadow_tooltip")):
+            prefix = f"preferences.ui_styles[0].{style.lower().replace(' ', '_')}."
+            paths = tuple(path for path in shadow_paths if path.startswith(prefix))
+            labels = {path: "Shadow Level" for path in paths if path.endswith(".shadow")}
+            _draw_text_style_fields(body, state, session, draft_rna, paths, style,
+                                    disclosure, labels=labels)
+
+    icons = outer_body.box()
+    body = _draw_disclosure(icons, state, "show_effect_icons", iface("Icons"))
+    if body is not None:
+        _draw_effect_fields(body, state, session, draft_rna, groups["icons"])
+
+    text = outer_body.box()
+    body = _draw_disclosure(text, state, "show_effect_text", iface("Text"))
+    if body is not None:
+        _wrapped(body, "Text Size uses points, not a scale multiplier.")
+        for style, disclosure in (("Panel Title", "show_text_panel"),
+                                  ("Widget", "show_text_widget"),
+                                  ("Tooltip", "show_text_tooltip")):
+            prefix = f"preferences.ui_styles[0].{style.lower().replace(' ', '_')}."
+            paths = tuple(path for path in groups["text"] if path.startswith(prefix))
+            labels = {path: "Text Size (pt)" for path in paths if path.endswith(".points")}
+            labels.update({path: "Font Weight" for path in paths
+                           if path.endswith(".character_weight")})
+            _draw_text_style_fields(body, state, session, draft_rna, paths, style,
+                                    disclosure, labels=labels)
+
+    blending = outer_body.box()
+    body = _draw_disclosure(blending, state, "show_effect_blending", iface("State Blending"))
+    if body is not None:
+        _draw_effect_fields(body, state, session, draft_rna, groups["state_blending"])
+        _wrapped(body, "Tints animated, keyframed, and driver controls.")
+
+    checker = outer_body.box()
+    body = _draw_disclosure(checker, state, "show_effect_checker", iface("Transparency Checker"))
+    if body is not None:
+        _draw_effect_fields(body, state, session, draft_rna, groups["transparency_checker"])
+        _wrapped(body, "Sets checker-square size used in alpha previews.")
+
+
 def _draw_viewport(layout, state, session, draft_rna):
     group = _viewport_group
     if group is None:
         return
     registry = get_registry()
+    edit_fields = viewport_edit_mode_fields(registry)
+    background = layout.box()
+    background.label(text=iface("Background · Global Theme"), icon="WORLD", text_ctxt=CONTEXT)
     enum_path = next((path for path in registry.editable_paths
                       if path.endswith("view_3d.space.gradients.background_type")), None)
     if enum_path:
-        background = layout.box()
-        background.label(text="Background · Global Theme", icon="WORLD", text_ctxt=CONTEXT)
-        background.prop(draft_rna, draft_attribute(enum_path), text="Type", expand=True, text_ctxt=CONTEXT)
+        background.prop(draft_rna, draft_attribute(enum_path), text=iface("Type"),
+                        expand=True, text_ctxt=CONTEXT)
         mode = session.draft.value(enum_path)
         for path in viewport_background_paths(registry, mode)[1:]:
             _draw_field(background, state, session, draft_rna, path)
@@ -2121,30 +2539,68 @@ def _draw_viewport(layout, state, session, draft_rna):
         "selection": ("view_3d.object_selected", "view_3d.object_active"),
         "guides": ("view_3d.grid", "view_3d.grid_major"),
     }
-    for section in group["groups"]:
-        suffixes = representatives.get(section["id"], ())
-        if not suffixes:
-            continue
-        box = layout.box()
-        box.label(text=section["label"], text_ctxt=CONTEXT)
-        for suffix in suffixes:
-            path = next((path for path in section["paths"] if path.endswith(suffix)), None)
-            if path:
-                _draw_field(box, state, session, draft_rna, path)
+    elements_box = layout.box()
+    elements = _draw_disclosure(
+        elements_box, state, "show_viewport_elements", iface("Viewport Elements"))
+    if elements is not None:
+        for section in group["groups"]:
+            if section["id"] == "background":
+                continue
+            section_box = elements.box()
+            body = _draw_disclosure(
+                section_box, state, f"show_viewport_{section['id']}", iface(section["label"]))
+            if body is None:
+                continue
+            suffixes = representatives.get(section["id"], ())
+            for suffix in suffixes:
+                path = next((path for path in section["paths"] if path.endswith(suffix)), None)
+                if path:
+                    _draw_field(body, state, session, draft_rna, path)
+
+        edit_sections = (
+            ("faces", "Faces"), ("edges", "Edges"), ("vertices", "Vertices"),
+            ("active", "Active Element"), ("wireframes", "Wireframes"),
+            ("orientation", "Face Orientation"),
+        )
+        for key, title in edit_sections:
+            section_box = elements.box()
+            body = _draw_disclosure(section_box, state, f"show_viewport_{key}", iface(title))
+            if body is None:
+                continue
+            for path in edit_fields[key]:
+                label = _EDIT_MODE_LABELS.get(path.removeprefix("preferences.themes[0]."))
+                _draw_field(body, state, session, draft_rna, path, label=label)
+            if key in {"faces", "edges"}:
+                mode_name = "Face" if key == "faces" else "Edge"
+                _wrapped(body, f"Used when {mode_name} selection mode is active.")
+            elif key == "active":
+                _wrapped(body, "One shared active color; active faces blend with selected color.")
+            elif key == "orientation":
+                _wrapped(body, "Follows face normals; overlay stays unchanged.")
     more = layout.operator("theme_studio.palette_details", text="More Colors and Guides", icon="PREFERENCES", text_ctxt=CONTEXT)
     more.group_id = "viewport"
 
 
 def _draw_contrast(layout, state, session):
-    results = analyze_contrast(get_registry(), session.draft.values)
+    global _contrast_cache
+    registry = get_registry()
+    draft = session.draft
+    values = draft.values
+    signature = (id(registry), tuple((path, spec) for path, spec in registry.fields.items()),
+                 frozenset(registry.editable_paths),
+                 tuple((path, tuple(value) if isinstance(value, (list, tuple)) else value)
+                       for path, value in values.items()))
+    if (_contrast_cache is None or _contrast_cache[0] is not draft
+            or _contrast_cache[1] != signature):
+        _contrast_cache = (draft, signature, analyze_contrast(registry, values))
+    results = _contrast_cache[2]
     warnings = [item for item in results if item["below_threshold"] is True]
     if warnings:
         layout.label(text=iface("Some colors may have low contrast."), icon="INFO", text_ctxt=CONTEXT)
 
 
 def _detail_group_label(group):
-    category, subgroup = group.split(".", 1)
-    return _DETAIL_GROUP_LABELS.get(subgroup, _DETAIL_LABELS.get(category, "Additional Controls"))
+    return _DETAIL_GROUP_LABELS[group]
 
 
 def _draw_detail_fields(layout, state, session, draft_rna, fields):
@@ -2152,8 +2608,9 @@ def _draw_detail_fields(layout, state, session, draft_rna, fields):
     for item in fields:
         groups.setdefault(get_registry().fields[item.path].group, []).append(item)
     for group, items in groups.items():
-        header, body = layout.panel(f"theme_studio_detail_{group}", default_closed=True)
-        header.label(text=_detail_group_label(group), text_ctxt=CONTEXT)
+        disclosure = next(item for item in state.detail_disclosures if item.group == group)
+        section = layout.box()
+        body = _draw_disclosure(section, disclosure, "expanded", _detail_group_label(group))
         if body is None:
             continue
         for item in items:
@@ -2546,6 +3003,8 @@ class THEME_STUDIO_MT_theme_selector(bpy.types.Menu):
 
     def draw(self, _context):
         layout = self.layout
+        layout.operator("theme_studio.manager_open", text=iface("Manage Themes"), icon="IMAGE_DATA")
+        layout.separator()
         layout.operator_context = "EXEC_DEFAULT"
         presets = native_themes.native_theme_presets()
         if not presets:
@@ -2581,22 +3040,28 @@ def session_draft_protected():
 def _workspace_mode(context=None):
     context = context or bpy.context
     addons = getattr(getattr(context, "preferences", None), "addons", None)
-    addon = addons.get(__package__) if addons is not None else None
+    addon = _addon_entry(addons)
     mode = getattr(getattr(addon, "preferences", None), "workspace_mode", "HYBRID")
     return mode if mode in {"PREFERENCES", "HYBRID", "NPANEL"} else "HYBRID"
 
 
 def _addon_preferences(context):
     addons = getattr(getattr(context, "preferences", None), "addons", None)
-    addon = addons.get(__package__) if addons is not None else None
+    addon = _addon_entry(addons)
     return getattr(addon, "preferences", None)
+
+
+def _addon_entry(addons):
+    if addons is None:
+        return None
+    return addons.get(__package__)
 
 
 def _selected_native_library(context, selected_path=None):
     preferences = _addon_preferences(context)
     path = selected_path if selected_path is not None else getattr(preferences, "native_library_path", "")
     if not path:
-        raise RuntimeError(iface("Select an existing asset library in Theme Studio add-on preferences."))
+        return ""
     if path not in {library_path for _name, library_path in native_themes.configured_libraries(context)}:
         raise RuntimeError(iface("Selected asset library is unavailable. Choose an existing library again."))
     return path
@@ -2615,10 +3080,29 @@ def _prepare_native_save(context):
     return session
 
 
-def _commit_native_theme(context, name, library_path, expected):
+def _commit_native_theme(context, name, library_path, expected, *, pair_source=None):
     global _theme_source_origin
     _prepare_native_save(context)
-    paths = native_themes.save_native_theme(context, name, library_path, expected=expected)
+    if pair_source is None:
+        paths = native_themes.save_native_theme(
+            context, name, library_path, expected=expected)
+    else:
+        paths = native_themes.save_native_theme(
+            context, name, library_path, expected=expected, pair_source=pair_source)
+    sync_result = getattr(native_themes, "_last_native_save_result", None)
+    if sync_result and sync_result.get("status") == "pending":
+        _notice("Theme saved to available location. Sync with other location is pending.", "WARNING")
+    for path in paths:
+        try:
+            refreshed = theme_manager.refresh_saved_theme(str(path))
+        except Exception as exc:
+            refreshed = False
+            detail = str(exc)
+        else:
+            detail = ""
+        if not refreshed:
+            _notice(("Theme was saved, but preview could not be refreshed{detail}.",
+                     {"detail": f": {detail}" if detail else ""}), "WARNING", (path,))
     _remember_native_theme_library_association(context, paths, library_path)
     try:
         _close_session("confirm")
@@ -2634,6 +3118,9 @@ def _record_native_save_result(name, paths, closed):
     global _theme_result
     _theme_result = {"kind": "save", "name": name,
                      "paths": tuple(map(str, paths)), "session_open": not closed}
+    sync_status = getattr(native_themes, "_last_native_save_result", {}).get("status")
+    if sync_status in {"pending", "synced"}:
+        _theme_result["sync_status"] = sync_status
 
 
 def _export_native_xml(context, filepath, expected):
@@ -2643,23 +3130,97 @@ def _export_native_xml(context, filepath, expected):
     _theme_result = {"kind": "export", "path": str(Path(filepath)), "session_open": True}
 
 
-def _apply_native_theme_preset(context, filepath):
+def _apply_native_theme_preset(
+        context, filepath, manager_receipt_runtime="",
+        manager_receipt_nonce="", manager_source_digest="",
+        manager_runtime_token=""):
     global _session_theme_path, _theme_source_origin, _theme_result, _theme_identity_unknown, _completion, _message, _severity, _issues
     filepath = str(Path(filepath).resolve())
     discovered = {str(Path(path).resolve()) for _label, path, _user_owned in native_themes.native_theme_presets()}
     if filepath not in discovered:
         raise RuntimeError(iface("Choose an existing Blender theme."))
     native_themes.validate_native_preset(filepath)
+    if manager_receipt_nonce:
+        try:
+            current_digest = hashlib.sha256(
+                Path(filepath).read_bytes()).hexdigest()
+        except OSError as exc:
+            raise RuntimeError(iface(
+                "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+        if current_digest != manager_source_digest:
+            raise RuntimeError(iface(
+                "Theme file changed or disappeared. Reopen manager and reload themes."))
+        runtime = (
+            manager_runtime_token
+            if not isinstance(manager_runtime_token, str)
+            else _manager_runtime_token(
+                _resolve_manager_receipt_runtime(manager_receipt_runtime),
+                manager_runtime_token))
+        if (runtime is None or runtime.closed
+                or (not isinstance(manager_runtime_token, str)
+                    and runtime is not manager_runtime_token)):
+            raise RuntimeError(iface(
+                "Theme Manager Apply request expired. Retry Apply."))
+        module = _resolve_manager_receipt_runtime(
+            manager_receipt_runtime)
+        validate = getattr(module, "validate_surface_apply", None)
+        if (not callable(validate) or not validate(
+                runtime, filepath, manager_source_digest,
+                manager_receipt_nonce)):
+            raise RuntimeError(iface(
+                "Theme Manager Apply request expired. Retry Apply."))
     try:
         native_themes.apply_native_theme(context, filepath)
     except Exception:
         _theme_identity_unknown = True
         raise
+    if manager_receipt_runtime and manager_receipt_nonce:
+        try:
+            module = _resolve_manager_receipt_runtime(
+                manager_receipt_runtime)
+            runtime = (
+                manager_runtime_token
+                if not isinstance(manager_runtime_token, str)
+                else _manager_runtime_token(
+                    module, manager_runtime_token))
+            if runtime is not None:
+                acknowledge = getattr(
+                    module, "acknowledge_surface_apply", None)
+                if callable(acknowledge):
+                    acknowledge(
+                        context, filepath, manager_source_digest,
+                        runtime, manager_receipt_nonce)
+        except Exception:
+            pass
     _reset_theme_status()
     _session_theme_path = filepath
     _theme_source_origin = _capture_theme_origin(context)
     _completion = "Session ended"
     _message, _severity, _issues = "", "INFO", ()
+
+
+def _resolve_manager_receipt_runtime(module_name):
+    if (not isinstance(module_name, str)
+            or not module_name.endswith(".manager_runtime")):
+        return None
+    module = sys.modules.get(module_name)
+    surface_name = f"{module_name.rpartition('.')[0]}.manager_surface"
+    surface = sys.modules.get(surface_name)
+    if (module is None or getattr(module, "__name__", None) != module_name
+            or surface is None or getattr(surface, "__name__", None) != surface_name
+            or getattr(module, "_surface", None) is not surface):
+        return None
+    return module
+
+
+def _manager_runtime_token(module, token_value):
+    if module is None or not isinstance(token_value, str):
+        return None
+    surface = getattr(module, "_surface", None)
+    runtime = getattr(surface, "_runtime", None)
+    if runtime is None or runtime.closed or str(id(runtime)) != token_value:
+        return None
+    return runtime
 
 
 def _native_preset_choice_items(self, _context):
@@ -2669,23 +3230,55 @@ def _native_preset_choice_items(self, _context):
     return _retain_native_enum_items(("preset", self.preset_options), items)
 
 
-def _load_selected_native_theme(context, filepath):
+def _load_selected_native_theme(
+        context, filepath, manager_receipt_runtime="",
+        manager_receipt_nonce="", manager_source_digest="",
+        manager_runtime_token=""):
     path = native_themes._canonical(Path(filepath))
     discovered = {native_themes._canonical(Path(candidate))
                   for _name, candidate, _owned in native_themes.native_theme_presets()}
     if path not in discovered:
         raise RuntimeError(iface("Choose an existing Blender theme."))
     native_themes.validate_native_preset(str(path))
+    if manager_receipt_nonce:
+        try:
+            digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError as exc:
+            raise RuntimeError(iface(
+                "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+        if digest != manager_source_digest:
+            raise RuntimeError(iface(
+                "Theme file changed or disappeared. Reopen manager and reload themes."))
+    runtime = manager_runtime_token
+    if isinstance(runtime, str):
+        runtime = _manager_runtime_token(
+            _resolve_manager_receipt_runtime(manager_receipt_runtime),
+            runtime)
+    if manager_receipt_nonce and runtime is None:
+        raise RuntimeError(iface(
+            "Theme Manager Apply request expired. Retry Apply."))
     if get_session() is not None:
-        bpy.ops.theme_studio.resolve_native_load("INVOKE_DEFAULT", filepath=str(path))
+        bpy.ops.theme_studio.resolve_native_load(
+            "INVOKE_DEFAULT", filepath=str(path),
+            manager_receipt_runtime=manager_receipt_runtime,
+            manager_receipt_nonce=manager_receipt_nonce,
+            manager_source_digest=manager_source_digest,
+            manager_runtime_token=(
+                runtime if not isinstance(manager_runtime_token, str)
+                else manager_runtime_token))
     else:
-        _apply_native_theme_preset(context, str(path))
+        _apply_native_theme_preset(
+            context, str(path), manager_receipt_runtime,
+            manager_receipt_nonce, manager_source_digest,
+            runtime)
 
 
 def _native_collision_choice_items(self, _context):
     plan = _native_save_plans.get(self.plan_token, {})
     choices = [("RENAME", iface("Rename"), iface("Choose a different name or path.")),
                ("CANCEL", iface("Cancel"), iface("Leave existing files and editing session unchanged."))]
+    if plan.get("kind") == "selected_export":
+        choices = choices[1:]
     if not plan.get("protected"):
         choices.insert(0, ("OVERWRITE", iface("Overwrite"), iface("Replace only the listed confirmed files.")))
     return _retain_native_enum_items(("collision", self.plan_token, plan.get("protected")), choices)
@@ -2698,6 +3291,23 @@ def _retain_native_enum_items(key, items):
 
 def _clear_native_save_plans():
     _native_save_plans.clear()
+
+
+def _validate_manager_apply_receipt(context, filepath, receipt):
+    del context
+    if receipt is None:
+        return
+    module = _resolve_manager_receipt_runtime(
+        receipt.get("manager_receipt_runtime"))
+    runtime_value = receipt.get("manager_runtime_token")
+    runtime = _manager_runtime_token(module, runtime_value)
+    validate = getattr(module, "validate_surface_apply", None)
+    if (runtime is None or not callable(validate)
+            or not validate(
+                runtime, filepath, receipt.get("manager_source_digest"),
+                receipt.get("manager_receipt_nonce"))):
+        raise RuntimeError(iface(
+            "Theme Manager Apply request expired. Retry Apply."))
 
 
 def _cache_native_save_plan(record):
@@ -2714,10 +3324,21 @@ class THEME_STUDIO_AP_preferences(bpy.types.AddonPreferences):
         ("HYBRID", "Hybrid", "Common palette in the N-panel; full workspace in Preferences > Themes"),
         ("NPANEL", "N-panel", "Full workspace in the N-panel only"),
     ), default="HYBRID")
+    show_topbar_theme_icon: BoolProperty(
+        name="Show Theme Studio icon in top bar",
+        description="Show Theme Studio's icon menu beside Help in the top bar.",
+        translation_context=CONTEXT, default=True, update=_navigation_visibility_changed)
+    show_edit_themes_menu: BoolProperty(
+        name="Show Themes entry in Edit menu",
+        description="Show the Themes menu entry under Blender's Edit menu.",
+        translation_context=CONTEXT, default=True, update=_navigation_visibility_changed)
     native_library_path: StringProperty(name="Asset Library", translation_context=CONTEXT, default="")
 
     def draw(self, context):
+        self.layout.operator("theme_studio.open", text=iface("Open Workspace"), icon="WINDOW")
         self.layout.prop(self, "workspace_mode")
+        self.layout.prop(self, "show_topbar_theme_icon")
+        self.layout.prop(self, "show_edit_themes_menu")
         libraries = native_themes.configured_libraries(context)
         selected = next((name for name, path in libraries if path == self.native_library_path), "")
         if selected:
@@ -2726,7 +3347,11 @@ class THEME_STUDIO_AP_preferences(bpy.types.AddonPreferences):
             self.layout.label(text=iface("Selected asset library is unavailable."), icon="ERROR")
         else:
             self.layout.label(text=iface("No asset library selected."), icon="INFO")
-        self.layout.operator("theme_studio.select_native_library", text=iface("Choose Existing Asset Library"), icon="FILE_FOLDER")
+        self.layout.operator("theme_studio.select_native_library",
+                             text=iface("Change Asset Library") if selected else iface("Choose Existing Asset Library"),
+                             icon="FILE_FOLDER")
+        if self.native_library_path:
+            self.layout.operator("theme_studio.clear_native_library", text=iface("Remove Library"), icon="X")
 
 
 class THEME_STUDIO_OT_select_native_library(bpy.types.Operator):
@@ -2766,28 +3391,56 @@ class THEME_STUDIO_OT_select_native_library(bpy.types.Operator):
             return {"CANCELLED"}
 
 
-def _begin_native_theme_save(context, name, library_path, resume_native_path="", *, finish_request=None):
+class THEME_STUDIO_OT_clear_native_library(bpy.types.Operator):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.clear_native_library"
+    bl_label = "Remove Library"
+
+    def execute(self, context):
+        preferences = _addon_preferences(context)
+        if preferences is None:
+            self.report({"WARNING"}, iface("Theme Studio preferences are unavailable."))
+            return {"CANCELLED"}
+        preferences.native_library_path = ""
+        return {"FINISHED"}
+
+
+def _begin_native_theme_save(
+        context, name, library_path, resume_native_path="", *,
+        finish_request=None, manager_receipt=None):
     if not name.strip():
         raise ValueError(iface("Enter a theme name."))
+    _validate_manager_apply_receipt(
+        context, resume_native_path, manager_receipt)
     if finish_request is not None:
         finish_request = _validate_finish_save_request(context, finish_request)
     library_path = _selected_native_library(context, library_path)
     _prepare_native_save(context)
     try:
-        plan = native_themes.plan_native_theme(context, name, library_path)
+        pair_source = finish_request.get("pair_source") if finish_request else None
+        if pair_source is None:
+            plan = native_themes.plan_native_theme(context, name, library_path)
+        else:
+            plan = native_themes.plan_native_theme(
+                context, name, library_path, pair_source=pair_source)
         if finish_request is not None and finish_request["save_mode"] == "UPDATE":
-            if (str(native_themes._canonical(Path(plan["paths"][0]))) != finish_request["update_target"]
+            if (not library_path or
+                    str(native_themes._canonical(Path(plan["paths"][0]))) != finish_request["update_target"]
                     or plan["expected"].get(native_themes._canonical(Path(finish_request["update_target"])))
                     != finish_request["source_origin"]["source_bytes"]):
                 raise RuntimeError(iface("The update destination changed. Choose the library again."))
         record = {"kind": "save", "name": name, "library_path": library_path,
                   "paths": tuple(plan["paths"]), "expected": dict(plan["expected"]),
+                  "pair_source": pair_source,
                   "protected": False, "resume_native_path": resume_native_path,
-                  "finish_request": finish_request}
+                  "finish_request": finish_request,
+                  "manager_receipt": manager_receipt}
     except native_themes.ProtectedThemeCollision as exc:
         record = {"kind": "save", "name": name, "library_path": library_path,
                   "paths": tuple(exc.paths), "expected": {}, "protected": True,
-                  "resume_native_path": resume_native_path, "finish_request": finish_request}
+                   "pair_source": None,
+                   "resume_native_path": resume_native_path, "finish_request": finish_request,
+                   "manager_receipt": manager_receipt}
     if record["protected"] or any(value is not None for value in record["expected"].values()):
         token = _cache_native_save_plan(record)
         result = bpy.ops.theme_studio.native_theme_collision("INVOKE_DEFAULT", plan_token=token)
@@ -2796,10 +3449,16 @@ def _begin_native_theme_save(context, name, library_path, resume_native_path="",
         return {"FINISHED"}
     if finish_request is not None:
         _validate_finish_save_request(context, finish_request)
-    paths, closed = _commit_native_theme(context, name, library_path, record["expected"])
+    if pair_source is None:
+        paths, closed = _commit_native_theme(
+            context, name, library_path, record["expected"])
+    else:
+        paths, closed = _commit_native_theme(
+            context, name, library_path, record["expected"], pair_source=pair_source)
     _record_native_save_result(name, paths, closed)
     if closed and resume_native_path:
-        _apply_native_theme_preset(context, resume_native_path)
+        _apply_native_theme_preset(context, resume_native_path, **(
+            manager_receipt or {}))
     return {"FINISHED"}
 
 
@@ -2811,6 +3470,10 @@ class THEME_STUDIO_OT_save_native_theme(bpy.types.Operator):
     name: StringProperty(name="Theme Name", translation_context=CONTEXT, default="", maxlen=80)
     library_path: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     resume_native_path: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_receipt_runtime: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_receipt_nonce: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_source_digest: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_runtime_token: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
     @classmethod
     def poll(cls, _context):
@@ -2820,7 +3483,7 @@ class THEME_STUDIO_OT_save_native_theme(bpy.types.Operator):
     def invoke(self, context, _event):
         if not self.name:
             self.name = context.window_manager.theme_studio_ui.profile_name
-        if not self.library_path:
+        if not self.library_path and _addon_preferences(context) is not None:
             preferences = _addon_preferences(context)
             self.library_path = getattr(preferences, "native_library_path", "")
         return context.window_manager.invoke_props_dialog(self, width=560, confirm_text=iface("Save Blender Theme"))
@@ -2828,13 +3491,43 @@ class THEME_STUDIO_OT_save_native_theme(bpy.types.Operator):
     def draw(self, context):
         self.layout.prop(self, "name")
         library_name = next((name for name, path in native_themes.configured_libraries(context)
-                             if path == self.library_path), iface("not selected"))
-        self.layout.label(text=iface("Selected asset library: {name}").format(name=library_name))
-        _wrapped(self.layout, "Saving writes a native XML theme preset and ends this editing session only after both files are saved.")
+                             if path == self.library_path), "")
+        if library_name:
+            self.layout.label(text=iface("Selected asset library: {name}").format(name=library_name))
+        else:
+            self.layout.label(text=iface("Blender user theme preset directory only."))
+        _wrapped(self.layout, "Saving writes a native XML theme preset to Blender's user preset directory and ends this editing session after all selected files are saved.")
 
     def execute(self, context):
         try:
-            result = _begin_native_theme_save(context, self.name, self.library_path, self.resume_native_path)
+            manager_runtime_token = self.manager_runtime_token
+            manager_receipt = None
+            if self.manager_receipt_nonce:
+                if not self.resume_native_path:
+                    raise RuntimeError(iface(
+                        "Theme Manager Apply request expired. Retry Apply."))
+                runtime = _manager_runtime_token(
+                    _resolve_manager_receipt_runtime(
+                        self.manager_receipt_runtime),
+                    manager_runtime_token)
+                try:
+                    current_digest = hashlib.sha256(
+                        Path(self.resume_native_path).read_bytes()).hexdigest()
+                except OSError as exc:
+                    raise RuntimeError(iface(
+                        "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+                if runtime is None or current_digest != self.manager_source_digest:
+                    raise RuntimeError(iface(
+                        "Theme Manager Apply request expired. Retry Apply."))
+                manager_receipt = {
+                    "manager_receipt_runtime": self.manager_receipt_runtime,
+                    "manager_receipt_nonce": self.manager_receipt_nonce,
+                    "manager_source_digest": self.manager_source_digest,
+                    "manager_runtime_token": manager_runtime_token,
+                }
+            result = _begin_native_theme_save(
+                context, self.name, self.library_path, self.resume_native_path,
+                manager_receipt=manager_receipt)
             context.window_manager.theme_studio_ui.profile_name = self.name
             return result
         except Exception as exc:
@@ -2851,10 +3544,25 @@ class THEME_STUDIO_OT_native_theme_collision(bpy.types.Operator):
     resolution: EnumProperty(items=_native_collision_choice_items, options={"SKIP_SAVE"},
                               translation_context=CONTEXT)
     new_name: StringProperty(name="New Name", translation_context=CONTEXT, default="", maxlen=80)
-
     def invoke(self, context, _event):
+        plan = _native_save_plans.get(self.plan_token, {})
+        self._manager_runtime_owner = None
+        self._manager_surface_token = None
+        if plan.get("kind") == "selected_export":
+            self._manager_runtime_owner = plan.get("manager_runtime_owner")
+            self._manager_surface_token = plan.get("manager_surface_token")
         self.resolution = "CANCEL"
-        return context.window_manager.invoke_props_dialog(self, width=620)
+        try:
+            result = context.window_manager.invoke_props_dialog(
+                self, width=620)
+            if "RUNNING_MODAL" not in result:
+                self._manager_runtime_owner = None
+                self._manager_surface_token = None
+            return result
+        except Exception:
+            self._manager_runtime_owner = None
+            self._manager_surface_token = None
+            raise
 
     def draw(self, _context):
         plan = _native_save_plans.get(self.plan_token)
@@ -2872,27 +3580,78 @@ class THEME_STUDIO_OT_native_theme_collision(bpy.types.Operator):
 
     def cancel(self, _context):
         _native_save_plans.pop(self.plan_token, None)
+        _release_manager_file_picker(self)
+
+    def __del__(self):
+        _release_manager_file_picker(self)
 
     def execute(self, context):
         plan = _native_save_plans.get(self.plan_token)
         if plan is None:
             self.report({"ERROR"}, iface("Save request expired. Start again."))
+            _release_manager_file_picker(self)
             return {"CANCELLED"}
         if plan["session"] is not get_session():
             _native_save_plans.pop(self.plan_token, None)
             self.report({"ERROR"}, iface("Save request expired. Start again."))
+            _release_manager_file_picker(self)
             return {"CANCELLED"}
         if self.resolution == "CANCEL":
             _native_save_plans.pop(self.plan_token, None)
+            _release_manager_file_picker(self)
+            return {"CANCELLED"}
+        try:
+            _validate_manager_apply_receipt(
+                context, plan.get("resume_native_path", ""),
+                plan.get("manager_receipt"))
+        except Exception as exc:
+            _native_save_plans.pop(self.plan_token, None)
+            self.report({"ERROR"}, str(exc))
+            _release_manager_file_picker(self)
             return {"CANCELLED"}
         if self.resolution == "RENAME":
             record = _native_save_plans.get(self.plan_token)
+            if record["kind"] == "selected_export":
+                self.report(
+                    {"ERROR"},
+                    iface("Choose another destination from the file browser."))
+                _native_save_plans.pop(self.plan_token, None)
+                _release_manager_file_picker(self)
+                return {"CANCELLED"}
             if record["kind"] == "save" and not self.new_name.strip():
                 self.report({"WARNING"}, iface("Enter a new name."))
+                _native_save_plans.pop(self.plan_token, None)
+                _release_manager_file_picker(self)
                 return {"CANCELLED"}
             if record["kind"] == "save":
                 try:
                     request = record.get("finish_request")
+                    receipt = record.get("manager_receipt")
+                    if receipt:
+                        runtime = receipt.get("manager_runtime_token")
+                        if (not isinstance(runtime, str)
+                                or _manager_runtime_token(
+                                    _resolve_manager_receipt_runtime(
+                                        receipt.get(
+                                            "manager_receipt_runtime")),
+                                    runtime) is None):
+                            receipt = None
+                    if receipt and not record.get("resume_native_path"):
+                        receipt = None
+                    _validate_manager_apply_receipt(
+                        context, record.get("resume_native_path", ""),
+                        receipt)
+                    if receipt:
+                        try:
+                            current = hashlib.sha256(
+                                Path(record["resume_native_path"]).read_bytes()
+                            ).hexdigest()
+                        except OSError as exc:
+                            raise RuntimeError(iface(
+                                "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+                        if current != receipt.get("manager_source_digest"):
+                            raise RuntimeError(iface(
+                                "Theme file changed or disappeared. Reopen manager and reload themes."))
                     if request is not None:
                         request = _validate_finish_save_request(context, request)
                         if request["save_mode"] == "UPDATE":
@@ -2907,30 +3666,79 @@ class THEME_STUDIO_OT_native_theme_collision(bpy.types.Operator):
                         request = dict(request, name=self.new_name,
                                        normalized_name=_finish_native_stem(self.new_name))
                     _native_save_plans.pop(self.plan_token, None)
-                    _begin_native_theme_save(context, self.new_name, record["library_path"],
-                                             record["resume_native_path"], finish_request=request)
+                    _begin_native_theme_save(
+                        context, self.new_name, record["library_path"],
+                        record["resume_native_path"], finish_request=request,
+                        manager_receipt=receipt)
                 except Exception as exc:
                     _error(exc)
                     self.report({"ERROR"}, _message_text(_message))
+                    _native_save_plans.pop(self.plan_token, None)
+                    _release_manager_file_picker(self)
                     return {"CANCELLED"}
             else:
                 _native_save_plans.pop(self.plan_token, None)
-                bpy.ops.theme_studio.export_native_xml("INVOKE_DEFAULT")
+                try:
+                    bpy.ops.theme_studio.export_native_xml("INVOKE_DEFAULT")
+                finally:
+                    _release_manager_file_picker(self)
+            _release_manager_file_picker(self)
             return {"FINISHED"}
         try:
-            if plan["kind"] == "save":
-                request = plan.get("finish_request")
-                if request is not None:
-                    request = _validate_finish_save_request(context, request)
-                    refreshed = native_themes.plan_native_theme(context, plan["name"], plan["library_path"])
-                    if (tuple(map(str, refreshed["paths"])) != tuple(map(str, plan["paths"]))
-                            or refreshed["expected"] != plan["expected"]):
-                        raise RuntimeError(iface("Theme files changed after confirmation. Start saving again."))
-                paths, closed = _commit_native_theme(context, plan["name"], plan["library_path"],
-                                                      plan["expected"])
+            if plan["kind"] == "selected_export":
+                adapter = _registered_native_file_ops()
+                adapter.export_selected_theme(context, plan["selected_plan"])
+                _native_save_plans.pop(self.plan_token, None)
+                return {"FINISHED"}
+            request = plan.get("finish_request")
+            receipt = plan.get("manager_receipt")
+            _validate_manager_apply_receipt(
+                context, plan.get("resume_native_path", ""), receipt)
+            if receipt:
+                runtime = receipt.get("manager_runtime_token")
+                if (not isinstance(runtime, str)
+                        or _manager_runtime_token(
+                            _resolve_manager_receipt_runtime(
+                                receipt.get("manager_receipt_runtime")),
+                            runtime) is None):
+                    receipt = None
+            if receipt and not plan.get("resume_native_path"):
+                receipt = None
+            if receipt:
+                try:
+                    current = hashlib.sha256(
+                        Path(plan["resume_native_path"]).read_bytes()
+                    ).hexdigest()
+                except OSError as exc:
+                    raise RuntimeError(iface(
+                        "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+                if current != receipt.get("manager_source_digest"):
+                    raise RuntimeError(iface(
+                        "Theme file changed or disappeared. Reopen manager and reload themes."))
+            if request is not None:
+                request = _validate_finish_save_request(context, request)
+                if plan.get("pair_source") is None:
+                    refreshed = native_themes.plan_native_theme(
+                        context, plan["name"], plan["library_path"])
+                else:
+                    refreshed = native_themes.plan_native_theme(
+                        context, plan["name"], plan["library_path"],
+                        pair_source=plan["pair_source"])
+                if (tuple(map(str, refreshed["paths"])) != tuple(map(str, plan["paths"]))
+                        or refreshed["expected"] != plan["expected"]):
+                    raise RuntimeError(iface("Theme files changed after confirmation. Start saving again."))
+                if plan.get("pair_source") is None:
+                    paths, closed = _commit_native_theme(
+                        context, plan["name"], plan["library_path"], plan["expected"])
+                else:
+                    paths, closed = _commit_native_theme(
+                        context, plan["name"], plan["library_path"], plan["expected"],
+                        pair_source=plan["pair_source"])
                 _record_native_save_result(plan["name"], paths, closed)
                 if closed and plan["resume_native_path"]:
-                    _apply_native_theme_preset(context, plan["resume_native_path"])
+                    _apply_native_theme_preset(
+                        context, plan["resume_native_path"],
+                        **(receipt or {}))
             else:
                 _export_native_xml(context, plan["filepath"], plan["expected"])
             return {"FINISHED"}
@@ -2940,6 +3748,330 @@ class THEME_STUDIO_OT_native_theme_collision(bpy.types.Operator):
             return {"CANCELLED"}
         finally:
             _native_save_plans.pop(self.plan_token, None)
+            _release_manager_file_picker(self)
+
+
+class THEME_STUDIO_OT_manager_import_xml(bpy.types.Operator, ImportHelper):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.manager_import_xml"
+    bl_label = "Import Theme XML"
+    bl_description = "Copy a theme XML into Blender's personal presets without applying it"
+    filename_ext = ".xml"
+    filter_glob: StringProperty(default="*.xml", options={"HIDDEN"})
+    manager_runtime_module: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, _event):
+        try:
+            _registered_native_file_ops()
+            _begin_manager_file_picker(self)
+            context.window_manager.fileselect_add(self)
+            return {"RUNNING_MODAL"}
+        except Exception as exc:
+            _release_manager_file_picker(self)
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+    def execute(self, context):
+        try:
+            adapter = _registered_native_file_ops()
+            destination = adapter.import_theme_xml(context, self.filepath)
+            try:
+                refreshed = _refresh_manager_gallery(
+                    self, context, destination)
+            except Exception:
+                refreshed = False
+            if not refreshed:
+                self.report(
+                    {"WARNING"},
+                    iface("Theme imported, but the manager gallery could not refresh."))
+            else:
+                self.report({"INFO"}, iface("Theme imported into personal presets."))
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        finally:
+            _release_manager_file_picker(self)
+
+    def cancel(self, _context):
+        _release_manager_file_picker(self)
+
+    def __del__(self):
+        _release_manager_file_picker(self)
+
+
+class THEME_STUDIO_OT_manager_export_selected_xml(
+        bpy.types.Operator, ExportHelper):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.manager_export_selected_xml"
+    bl_label = "Export Selected Theme XML"
+    bl_description = "Export the selected theme's original XML"
+    filename_ext = ".xml"
+    filter_glob: StringProperty(default="*.xml", options={"HIDDEN"})
+    source_filepath: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    source_digest: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_runtime_module: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, _event):
+        try:
+            _registered_native_file_ops()
+            if (not self.source_filepath or len(self.source_digest) != 64
+                    or len(bytes.fromhex(self.source_digest)) != 32):
+                raise ValueError(iface(
+                    "Selected theme has no valid loaded-file signature."))
+            if not self.filepath:
+                self.filepath = Path(self.source_filepath).name
+            _begin_manager_file_picker(self)
+            context.window_manager.fileselect_add(self)
+            return {"RUNNING_MODAL"}
+        except Exception as exc:
+            _release_manager_file_picker(self)
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+    def execute(self, context):
+        try:
+            adapter = _registered_native_file_ops()
+            destination = bpy.path.ensure_ext(self.filepath, self.filename_ext)
+            plan = adapter.plan_selected_theme_export(
+                context, self.source_filepath, destination,
+                source_digest=self.source_digest)
+            if plan["expected_destination"] is not None:
+                token = _cache_native_save_plan({
+                    "kind": "selected_export",
+                    "paths": (Path(destination),),
+                    "protected": False,
+                    "selected_plan": plan,
+                    "manager_runtime_owner": getattr(
+                        self, "_manager_runtime_owner", None),
+                    "manager_surface_token": getattr(
+                        self, "_manager_surface_token", None),
+                })
+                result = bpy.ops.theme_studio.native_theme_collision(
+                    "INVOKE_DEFAULT", plan_token=token)
+                if "RUNNING_MODAL" in result:
+                    self._manager_runtime_owner = None
+                    self._manager_surface_token = None
+                if "CANCELLED" in result:
+                    _native_save_plans.pop(token, None)
+                return {"FINISHED"}
+            adapter.export_selected_theme(context, plan)
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        finally:
+            _release_manager_file_picker(self)
+
+    def cancel(self, _context):
+        _release_manager_file_picker(self)
+
+    def __del__(self):
+        _release_manager_file_picker(self)
+
+
+class THEME_STUDIO_OT_manager_edit_theme(bpy.types.Operator):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.manager_edit_theme"
+    bl_label = "Edit Theme"
+    bl_options = {"INTERNAL"}
+
+    source_filepath: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    source_digest: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_runtime_module: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, _context):
+        return _registry is not None and not _recovery_path
+
+    def execute(self, context):
+        if _registry is None or _recovery_path:
+            self.report({"ERROR"}, iface(
+                "Resolve Theme Studio recovery before editing a theme."))
+            return {"CANCELLED"}
+        if get_session() is not None:
+            self.report({"ERROR"}, iface(
+                "Use Finish to end the current session before editing another theme."))
+            return {"CANCELLED"}
+        loaded = started = False
+        try:
+            _begin_manager_file_picker(self)
+            if (not self.source_filepath or len(self.source_digest) != 64
+                    or len(bytes.fromhex(self.source_digest)) != 32):
+                raise ValueError(iface(
+                    "Selected theme has no valid loaded-file signature."))
+            data = Path(self.source_filepath).read_bytes()
+            if hashlib.sha256(data).hexdigest() != self.source_digest:
+                raise RuntimeError(iface(
+                    "Theme changed on disk. Select it again."))
+            _apply_native_theme_preset(context, self.source_filepath)
+            loaded = True
+            THEME_STUDIO_OT_start.run(self, context)
+            started = True
+            if "FINISHED" not in bpy.ops.theme_studio.open():
+                raise RuntimeError(iface(
+                    "Theme Studio controls could not be opened."))
+            return {"FINISHED"}
+        except Exception as exc:
+            message = str(exc)
+            if started:
+                message = iface(
+                    "Theme loaded and editing started, but controls could not open: {detail}").format(detail=str(exc))
+            elif loaded:
+                message = iface(
+                    "Theme loaded, but editing could not start: {detail}").format(detail=str(exc))
+            self.report({"ERROR"}, message)
+            return {"CANCELLED"}
+        finally:
+            _release_manager_file_picker(self)
+
+
+class THEME_STUDIO_OT_manager_duplicate_theme(bpy.types.Operator):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.manager_duplicate_theme"
+    bl_label = "Duplicate Theme"
+    bl_options = {"INTERNAL"}
+
+    source_filepath: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    source_digest: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_runtime_module: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    def invoke(self, context, _event):
+        try:
+            _registered_manager_theme_actions()
+            if (not self.source_filepath or len(self.source_digest) != 64
+                    or len(bytes.fromhex(self.source_digest)) != 32):
+                raise ValueError(iface(
+                    "Selected theme has no valid loaded-file signature."))
+            _begin_manager_file_picker(self)
+            return self.execute(context)
+        except Exception as exc:
+            _release_manager_file_picker(self)
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+    def execute(self, context):
+        try:
+            actions = _registered_manager_theme_actions()
+            destination = actions.duplicate_theme(
+                context, self.source_filepath,
+                source_digest=self.source_digest)
+            if not _refresh_manager_gallery(self, context, destination):
+                self.report(
+                    {"WARNING"},
+                    iface("Theme duplicated, but the manager gallery could not refresh."))
+            else:
+                self.report({"INFO"}, iface("Theme duplicated into personal presets."))
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        finally:
+            _release_manager_file_picker(self)
+
+    def cancel(self, _context):
+        _release_manager_file_picker(self)
+
+    def __del__(self):
+        _release_manager_file_picker(self)
+
+
+class THEME_STUDIO_OT_manager_delete_theme(bpy.types.Operator):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.manager_delete_theme"
+    bl_label = "Delete Theme"
+    bl_options = {"INTERNAL"}
+
+    source_filepath: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    source_digest: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_runtime_module: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    include_library: BoolProperty(
+        name="Delete also from library", default=False)
+
+    def invoke(self, context, event):
+        try:
+            actions = _registered_manager_theme_actions()
+            if (not self.source_filepath or len(self.source_digest) != 64
+                    or len(bytes.fromhex(self.source_digest)) != 32):
+                raise ValueError(iface(
+                    "Selected theme has no valid loaded-file signature."))
+            _begin_manager_file_picker(self)
+            self._delete_plan = actions.plan_delete_theme(
+                context, self.source_filepath,
+                source_digest=self.source_digest)
+            if not isinstance(self._delete_plan, dict):
+                raise RuntimeError("Could not prepare theme deletion.")
+            self._include_library_available = bool(
+                self._delete_plan.get("library_path"))
+            self.include_library = False
+            result = context.window_manager.invoke_props_dialog(
+                self, width=420, confirm_text=iface("Delete"))
+            if "RUNNING_MODAL" not in result:
+                _release_manager_file_picker(self)
+            return result
+        except Exception as exc:
+            _release_manager_file_picker(self)
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+    def draw(self, _context):
+        plan = getattr(self, "_delete_plan", {})
+        preset_path = plan.get("preset_path")
+        if preset_path:
+            self.layout.label(text=iface("Personal preset"))
+            self.layout.label(text=preset_path)
+        if getattr(self, "_include_library_available", False):
+            library_path = plan.get("library_path")
+            self.layout.label(text=iface("Library copy"))
+            self.layout.label(text=library_path)
+            self.layout.prop(self, "include_library")
+            consequence = (
+                "Both files and their library link will be deleted."
+                if self.include_library else
+                "The personal preset will be deleted; the library copy will remain and its link will be removed.")
+        else:
+            consequence = "Only the personal preset will be deleted."
+        self.layout.label(text=iface(consequence))
+
+    def execute(self, context):
+        try:
+            plan = getattr(self, "_delete_plan", None)
+            if plan is None:
+                raise RuntimeError("Theme deletion confirmation expired.")
+            if self.include_library and not getattr(
+                    self, "_include_library_available", False):
+                raise RuntimeError("This theme has no verified library copy.")
+            deleted = _registered_manager_theme_actions().delete_theme(
+                context, plan, include_library=self.include_library)
+            if not deleted:
+                raise RuntimeError("Theme was not deleted.")
+            if not _refresh_manager_after_delete(self, context):
+                self.report(
+                    {"WARNING"},
+                    iface("Theme deleted, but the manager gallery could not refresh."))
+            else:
+                self.report({"INFO"}, iface("Theme deleted."))
+            return {"FINISHED"}
+        except Exception as exc:
+            if getattr(self, "_delete_plan", None) is not None:
+                try:
+                    refreshed = _refresh_manager_after_delete(self, context)
+                except Exception:
+                    refreshed = False
+                if not refreshed:
+                    self.report(
+                        {"WARNING"},
+                        iface("Themes could not refresh after the deletion attempt."))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        finally:
+            _release_manager_file_picker(self)
+
+    def cancel(self, _context):
+        _release_manager_file_picker(self)
+
+    def __del__(self):
+        _release_manager_file_picker(self)
 
 
 class THEME_STUDIO_OT_export_native_xml(bpy.types.Operator, ExportHelper):
@@ -2989,6 +4121,10 @@ class THEME_STUDIO_OT_load_native_theme(bpy.types.Operator):
     bl_label = "Load Blender Theme…"
     bl_description = "Load an existing Blender native theme preset"
     filepath: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_receipt_runtime: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_receipt_nonce: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_source_digest: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_runtime_token: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     preset_options: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     preset_choice: EnumProperty(items=_native_preset_choice_items, options={"SKIP_SAVE"},
                                 translation_context=CONTEXT)
@@ -3013,7 +4149,27 @@ class THEME_STUDIO_OT_load_native_theme(bpy.types.Operator):
     def execute(self, context):
         try:
             if self.filepath:
-                _load_selected_native_theme(context, self.filepath)
+                if self.manager_receipt_nonce:
+                    try:
+                        current = hashlib.sha256(
+                            Path(self.filepath).read_bytes()).hexdigest()
+                    except OSError as exc:
+                        raise RuntimeError(iface(
+                            "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+                    if current != self.manager_source_digest:
+                        raise RuntimeError(iface(
+                            "Theme file changed or disappeared. Reopen manager and reload themes."))
+                    runtime = _manager_runtime_token(
+                        _resolve_manager_receipt_runtime(
+                            self.manager_receipt_runtime),
+                        self.manager_runtime_token)
+                    if runtime is None:
+                        raise RuntimeError(iface(
+                            "Theme Manager Apply request expired. Retry Apply."))
+                _load_selected_native_theme(
+                    context, self.filepath, self.manager_receipt_runtime,
+                    self.manager_receipt_nonce, self.manager_source_digest,
+                    self.manager_runtime_token)
                 return {"FINISHED"}
             if self.preset_choice == "NONE":
                 raise ValueError(iface("Choose an existing Blender theme."))
@@ -3035,6 +4191,10 @@ class THEME_STUDIO_OT_resolve_native_load(bpy.types.Operator):
     bl_idname = "theme_studio.resolve_native_load"
     bl_label = "Resolve Editing Before Loading"
     filepath: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_receipt_runtime: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_receipt_nonce: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_source_digest: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    manager_runtime_token: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     resolution: EnumProperty(name="Current Editing", translation_context=CONTEXT, items=(
         ("SAVE", "Save Current", "Save a named native preset, then load selected preset"),
         ("DISCARD", "Discard Current", "Restore initial theme, then load selected preset"),
@@ -3051,18 +4211,69 @@ class THEME_STUDIO_OT_resolve_native_load(bpy.types.Operator):
 
     def execute(self, context):
         try:
+            if self.resolution not in {"SAVE", "DISCARD", "CANCEL"}:
+                raise ValueError(iface("Choose how to resolve the current session."))
             discovered = {str(Path(path).resolve()) for _label, path, _user_owned
                           in native_themes.native_theme_presets()}
             if str(Path(self.filepath).resolve()) not in discovered:
                 raise RuntimeError(iface("Choose an existing Blender theme."))
             native_themes.validate_native_preset(self.filepath)
+            if self.manager_receipt_nonce:
+                try:
+                    current = hashlib.sha256(
+                        Path(self.filepath).read_bytes()).hexdigest()
+                except OSError as exc:
+                    raise RuntimeError(iface(
+                        "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+                if current != self.manager_source_digest:
+                    raise RuntimeError(iface(
+                        "Theme file changed or disappeared. Reopen manager and reload themes."))
             if self.resolution == "CANCEL":
                 return {"CANCELLED"}
+            if self.manager_receipt_nonce and not self.manager_runtime_token:
+                raise RuntimeError(iface(
+                    "Theme Manager Apply request expired. Retry Apply."))
+            runtime = _manager_runtime_token(
+                _resolve_manager_receipt_runtime(
+                    self.manager_receipt_runtime),
+                self.manager_runtime_token)
+            if self.manager_receipt_nonce and runtime is None:
+                raise RuntimeError(iface(
+                    "Theme Manager Apply request expired. Retry Apply."))
+            if self.manager_receipt_nonce:
+                _validate_manager_apply_receipt(
+                    context, self.filepath, {
+                        "manager_receipt_runtime": self.manager_receipt_runtime,
+                        "manager_receipt_nonce": self.manager_receipt_nonce,
+                        "manager_source_digest": self.manager_source_digest,
+                        "manager_runtime_token": self.manager_runtime_token,
+                    })
+            self.manager_runtime_token = (
+                self.manager_runtime_token if self.manager_receipt_nonce
+                else "")
             if self.resolution == "SAVE":
-                bpy.ops.theme_studio.save_native_theme("INVOKE_DEFAULT", resume_native_path=self.filepath)
+                if self.manager_receipt_nonce:
+                    try:
+                        current = hashlib.sha256(
+                            Path(self.filepath).read_bytes()).hexdigest()
+                    except OSError as exc:
+                        raise RuntimeError(iface(
+                            "Theme file changed or disappeared. Reopen manager and reload themes.")) from exc
+                    if current != self.manager_source_digest:
+                        raise RuntimeError(iface(
+                            "Theme file changed or disappeared. Reopen manager and reload themes."))
+                bpy.ops.theme_studio.save_native_theme(
+                    "INVOKE_DEFAULT", resume_native_path=self.filepath,
+                    manager_receipt_runtime=self.manager_receipt_runtime,
+                    manager_receipt_nonce=self.manager_receipt_nonce,
+                    manager_source_digest=self.manager_source_digest,
+                    manager_runtime_token=self.manager_runtime_token)
                 return {"FINISHED"}
             _close_session("cancel")
-            _apply_native_theme_preset(context, self.filepath)
+            _apply_native_theme_preset(
+                context, self.filepath, self.manager_receipt_runtime,
+                self.manager_receipt_nonce, self.manager_source_digest,
+                runtime)
             return {"FINISHED"}
         except Exception as exc:
             _error(exc)
@@ -3135,7 +4346,8 @@ def _draw_workspace(layout, context):
     session = get_session()
     heading = layout.row(align=True)
     heading.label(text=iface("Customize Theme"), icon="COLOR", text_ctxt=CONTEXT)
-    heading.menu("THEME_STUDIO_MT_session", text="", icon="DOWNARROW_HLT")
+    heading.operator("theme_studio.manager_open", text=iface("Manage Themes"), icon="COLOR")
+    _draw_utilities(layout, narrow=_workspace_mode(context) == "NPANEL")
     if _recovery_path:
         _draw_recovery(layout)
         return
@@ -3156,7 +4368,8 @@ def _draw_workspace(layout, context):
         secondary = layout.row(align=True)
         secondary.scale_y = 0.85
         secondary.operator("theme_studio.load_profile", text=iface("Load Theme Studio Project…"), icon="FILE_FOLDER")
-        if _workspace_mode(context) != "NPANEL":
+        if (_workspace_mode(context) != "NPANEL"
+                and (context.area is None or context.area.type != "PREFERENCES")):
             secondary.operator("theme_studio.open", text=iface("Open Preferences"), icon="PREFERENCES")
         if _severity == "INFO":
             _draw_status(layout, state)
@@ -3170,15 +4383,15 @@ def _draw_workspace(layout, context):
         layout.operator("theme_studio.cancel", text=iface("Retry Restore"), icon="CANCEL")
         return
     warning = layout.box()
-    _wrapped(warning, "Preview is live, not saved. Do not use Blender's Save Preferences during preview.")
-    _wrapped(warning, "Closing Preferences does not end preview. Use Finish here." if
-             _workspace_mode(context) != "NPANEL" else
-             "Hiding this panel does not end preview. Use Finish here.")
-    if _workspace_mode(context) != "NPANEL":
-        warning.operator("theme_studio.open", text=iface("Open Preferences"), icon="PREFERENCES")
+    warning.label(text=iface("Preview is live and unsaved. Do not save Blender preferences during preview. " +
+                             ("Closing Preferences does not end preview; use Finish." if
+                              _workspace_mode(context) != "NPANEL" else
+                              "Hiding this panel does not end preview; use Finish.")),
+                  text_ctxt=CONTEXT)
     if session._auto_save_owned and session.backend.get_auto_save():
         warning.alert = True
-        _wrapped(warning, "Save on Exit changed during preview. Further edits are blocked.")
+        warning.label(text=iface("Save on Exit changed during preview. Further edits are blocked."),
+                      text_ctxt=CONTEXT)
     navigation = layout.row(align=True)
     navigation.prop(state, "workspace_page", expand=True)
     secondary = layout.row(align=True)
@@ -3190,13 +4403,14 @@ def _draw_workspace(layout, context):
         compare = secondary.row(align=True)
         compare.enabled = _theme_changed_or_pending(session)
         compare.operator("theme_studio.previous", text=iface("Compare"), icon="ARROW_LEFTRIGHT")
-    secondary.operator("theme_studio.finish", text=iface("Finish…"), icon="CHECKMARK")
+    secondary.operator("theme_studio.cancel", text=iface("Discard"), icon="CANCEL")
+    secondary.operator("theme_studio.finish", text=iface("Finish"), icon="CHECKMARK")
     history = layout.row(align=True)
     history.scale_y = 0.8
     history.operator_context = "INVOKE_DEFAULT"
-    history.label(text=iface("Edit"), text_ctxt=CONTEXT)
-    history.operator("theme_studio.undo", text="", icon="LOOP_BACK")
-    history.operator("theme_studio.redo", text="", icon="LOOP_FORWARDS")
+    history.label(text=iface("Theme Studio history"), text_ctxt=CONTEXT)
+    history.operator("theme_studio.undo", text=iface("Undo"), icon="LOOP_BACK")
+    history.operator("theme_studio.redo", text=iface("Redo"), icon="LOOP_FORWARDS")
     draft_rna = context.window_manager.theme_studio_draft
     if state.workspace_page == "theme":
         _draw_palette(layout, state, session)
@@ -3215,7 +4429,53 @@ def _draw_preferences_entry(self, context):
 
 
 def _draw_project_access(self, _context):
-    self.layout.operator("theme_studio.open", text=iface("Theme Studio"), icon="PREFERENCES")
+    self.layout.operator("theme_studio.open", text=iface("Theme Studio"), icon="COLOR")
+
+
+def _draw_themes_menu(self, context):
+    preferences = _addon_preferences(context)
+    if not getattr(preferences, "show_topbar_theme_icon", True):
+        return
+    menu = self.layout.row(align=True)
+    menu.scale_x = 0.9
+    menu.scale_y = 0.9
+    menu.menu("THEME_STUDIO_MT_manage_themes", text="", icon="COLOR")
+
+
+def _draw_edit_themes(self, context):
+    preferences = _addon_preferences(context)
+    if not getattr(preferences, "show_edit_themes_menu", True):
+        return
+    self.layout.menu("THEME_STUDIO_MT_manage_themes", text=iface("Themes"), icon="COLOR")
+
+
+class THEME_STUDIO_MT_manage_themes(bpy.types.Menu):
+    bl_translation_context = CONTEXT
+    bl_label = "Theme Studio"
+
+    def draw(self, _context):
+        self.layout.operator("theme_studio.open", text=iface("Theme Studio Workspace"), icon="PREFERENCES")
+        self.layout.operator("theme_studio.manager_open", text=iface("Manage Themes"), icon="IMAGE_DATA")
+
+
+class THEME_STUDIO_OT_manage_themes(bpy.types.Operator):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.manage_themes"
+    bl_label = "Manage Themes"
+
+    def execute(self, _context):
+        return bpy.ops.theme_studio.manager_open('INVOKE_DEFAULT')
+
+
+def _draw_utilities(layout, *, hybrid=False, narrow=False):
+    row = layout.row(align=True)
+    if hybrid:
+        row.operator("theme_studio.open", text=iface("Full Workspace"), icon="WINDOW")
+    settings = row.operator("preferences.addon_show", text=iface("Settings"), icon="PREFERENCES")
+    settings.module = __package__
+    links = layout.row(align=True) if narrow else row
+    github = links.operator("wm.url_open", text=iface("GitHub"), icon="URL")
+    github.url = "https://github.com/charliepvc/blender-theme-studio"
 
 
 def _area_region_at(screen, mouse_x, mouse_y):
@@ -3401,19 +4661,20 @@ class THEME_STUDIO_OT_open(bpy.types.Operator):
                 return {"FINISHED"}
             self.report({"WARNING"}, iface("Open a 3D View to use Theme Studio in its sidebar."))
             return {"CANCELLED"}
+        return bpy.ops.theme_studio.open_preferences()
+
+
+class THEME_STUDIO_OT_open_preferences(bpy.types.Operator):
+    bl_translation_context = CONTEXT
+    bl_idname = "theme_studio.open_preferences"
+    bl_label = "Open Theme Studio Preferences"
+
+    def execute(self, context):
         try:
             result = bpy.ops.screen.userpref_show()
             if "CANCELLED" in result:
                 raise RuntimeError(iface("Blender Preferences could not be opened."))
-            preferences_window = next((window for window in context.window_manager.windows
-                                       if window.screen and any(area.type == "PREFERENCES"
-                                                                for area in window.screen.areas)), None)
-            if preferences_window is None:
-                raise RuntimeError(iface("Blender Preferences window is unavailable."))
             context.preferences.active_section = "THEMES"
-            for area in preferences_window.screen.areas:
-                if area.type == "PREFERENCES":
-                    area.tag_redraw()
             return {"FINISHED"}
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
@@ -3443,7 +4704,7 @@ def _draw_npanel_shortcut(layout, context):
     layout.use_property_split = False
     heading = layout.row(align=True)
     heading.label(text=iface("Theme Studio · Hybrid"), icon="COLOR", text_ctxt=CONTEXT)
-    heading.operator("theme_studio.open", text=iface("Full Workspace"), icon="PREFERENCES")
+    _draw_utilities(layout, hybrid=True, narrow=True)
     if _recovery_path:
         _draw_recovery(layout)
         return
@@ -3459,9 +4720,10 @@ def _draw_npanel_shortcut(layout, context):
                  "Restore incomplete. Editing is blocked. Retry restoration here.")
         layout.operator("theme_studio.cancel", text=iface("Retry Restore"), icon="CANCEL")
         return
-    _wrapped(layout, "Preview is live, not saved. Do not use Blender's Save Preferences during preview.")
+    _wrapped(layout, "Preview is live and unsaved. Do not save Blender preferences during preview. " +
+             "Hiding this panel does not end preview; use Finish.")
     actions = layout.row(align=True)
-    actions.operator("theme_studio.finish", text=iface("Finish…"), icon="CHECKMARK")
+    actions.operator("theme_studio.finish", text=iface("Finish"), icon="CHECKMARK")
     _draw_palette(layout, context.window_manager.theme_studio_ui, session)
 
 
@@ -3481,15 +4743,20 @@ def _show_theme_npanel(context):
 
 def _install_ui_hooks():
     global _ui_hooks_registered
-    required = (("USERPREF_PT_theme", "prepend", _draw_preferences_entry),
-                ("TOPBAR_MT_editor_menus", "append", _draw_project_access))
-    for name, method, callback in required:
-        menu = getattr(bpy.types, name, None)
-        if menu is None:
-            raise RuntimeError(iface("Required Blender menu is unavailable: {name}").format(name=name))
-        getattr(menu, method)(callback)
-        _ui_hooks.append((menu, callback))
-        _ui_hooks_registered = True
+    try:
+        required = (("USERPREF_PT_theme", "prepend", _draw_preferences_entry),
+                    ("TOPBAR_MT_editor_menus", "append", _draw_themes_menu),
+                    ("TOPBAR_MT_edit", "append", _draw_edit_themes))
+        for name, method, callback in required:
+            menu = getattr(bpy.types, name, None)
+            if menu is None:
+                raise RuntimeError(iface("Required Blender menu is unavailable: {name}").format(name=name))
+            getattr(menu, method)(callback)
+            _ui_hooks.append((menu, callback))
+            _ui_hooks_registered = True
+    except Exception:
+        _remove_ui_hooks()
+        raise
 
 
 def _remove_ui_hooks():
@@ -3503,13 +4770,21 @@ def _remove_ui_hooks():
 
 
 _CLASSES = (
-    THEME_STUDIO_AP_preferences, THEME_STUDIO_PG_target, THEME_STUDIO_PG_state,
+    THEME_STUDIO_AP_preferences, THEME_STUDIO_PG_target, THEME_STUDIO_PG_detail_disclosure,
+    THEME_STUDIO_PG_state,
     THEME_STUDIO_OT_start, THEME_STUDIO_OT_preview,
     THEME_STUDIO_OT_previous, THEME_STUDIO_OT_cancel, THEME_STUDIO_OT_confirm,
     THEME_STUDIO_OT_finish, THEME_STUDIO_OT_save_preferences, THEME_STUDIO_OT_undo, THEME_STUDIO_OT_redo,
     THEME_STUDIO_OT_common_value, THEME_STUDIO_OT_palette_details,
-    THEME_STUDIO_OT_select_native_library, THEME_STUDIO_OT_save_native_theme,
-    THEME_STUDIO_OT_native_theme_collision, THEME_STUDIO_OT_export_native_xml,
+    THEME_STUDIO_OT_select_native_library, THEME_STUDIO_OT_clear_native_library,
+    THEME_STUDIO_OT_save_native_theme,
+    THEME_STUDIO_OT_native_theme_collision,
+    THEME_STUDIO_OT_manager_import_xml,
+    THEME_STUDIO_OT_manager_export_selected_xml,
+    THEME_STUDIO_OT_manager_edit_theme,
+    THEME_STUDIO_OT_manager_duplicate_theme,
+    THEME_STUDIO_OT_manager_delete_theme,
+    THEME_STUDIO_OT_export_native_xml,
     THEME_STUDIO_OT_load_native_theme, THEME_STUDIO_OT_resolve_native_load,
     THEME_STUDIO_OT_reopen_initial, THEME_STUDIO_OT_recovery_choice,
     THEME_STUDIO_OT_retry_recovery_discovery, THEME_STUDIO_OT_archive_recovery, THEME_STUDIO_OT_recovery,
@@ -3517,13 +4792,14 @@ _CLASSES = (
     THEME_STUDIO_OT_copy_report, THEME_STUDIO_OT_page,
     THEME_STUDIO_OT_save_profile, THEME_STUDIO_OT_load_profile, THEME_STUDIO_OT_safety,
     THEME_STUDIO_MT_session, THEME_STUDIO_MT_theme_selector, THEME_STUDIO_UL_fields,
-    THEME_STUDIO_OT_open, THEME_STUDIO_PT_theme,
+    THEME_STUDIO_MT_manage_themes, THEME_STUDIO_OT_manage_themes,
+    THEME_STUDIO_OT_open, THEME_STUDIO_OT_open_preferences, THEME_STUDIO_PT_theme,
 )
 
 
 def register(*, storage_dir=None):
     """storage_dir is an explicit override for isolated probes."""
-    global _registry, _storage_override, _attributes, _color_attributes, _alpha_attributes, _palette_map, _viewport_group, _detail_map, _palette_keys, _palette_alpha_keys, _roundness_paths, _detail_items, _detail_context_items, _detail_context_labels, _recovery_path, _recovery_document, _recovery_plan, _recovery_error, _recovery_detail, _recovery_progress, _recovery_blocked, _recovery_records, _recovery_filenames, _ui_hooks_registered, _theme_source_origin
+    global _registry, _storage_override, _attributes, _color_attributes, _alpha_attributes, _palette_map, _contrast_cache, _viewport_group, _detail_map, _palette_keys, _palette_alpha_keys, _roundness_paths, _control_shading_paths, _effect_groups, _detail_items, _detail_context_items, _detail_context_labels, _recovery_path, _recovery_document, _recovery_plan, _recovery_error, _recovery_detail, _recovery_progress, _recovery_blocked, _recovery_records, _recovery_filenames, _ui_hooks_registered, _theme_source_origin
     if _registered_classes:
         raise RuntimeError(iface("Theme Studio UI is already registered."))
     if get_session() is not None:
@@ -3537,6 +4813,11 @@ def register(*, storage_dir=None):
     _viewport_group = next((item for item in groups if item["id"] == "viewport"), None)
     _detail_map = tuple(detail_categories(_registry))
     _roundness_paths = roundness_paths(_registry)
+    _control_shading_paths = {
+        attribute: control_shading_paths(_registry, attribute)
+        for attribute in ("show_shaded", "shadetop", "shadedown")
+    }
+    _effect_groups = global_effect_groups(_registry)
     _detail_items = tuple((item["id"], _DETAIL_LABELS.get(item["id"], item["label"]),
                            "{count} controls".format(count=len(item["paths"]))) for item in _detail_map)
     _palette_keys = {group["id"]: f"palette_{index:02d}" for index, group in enumerate(_palette_map)}
@@ -3571,6 +4852,12 @@ def register(*, storage_dir=None):
     border_group = next(group for group in _palette_map if group["id"] == "borders")
     palette_props.update({key: _palette_alpha_property(border_group) for key in _palette_alpha_keys.values()})
     palette_props["roundness_common"] = _roundness_property(_roundness_paths)
+    for attribute, property_name in (("show_shaded", "shading_enabled"),
+                                     ("shadetop", "shading_top"),
+                                     ("shadedown", "shading_bottom")):
+        paths = _control_shading_paths[attribute]
+        palette_props[property_name] = _linked_effect_property(
+            attribute, paths, _registry.fields[paths[0]])
     palette_class = type("THEME_STUDIO_PG_palette", (bpy.types.PropertyGroup,), {
         "__module__": __name__, "__annotations__": palette_props,
     })
@@ -3578,6 +4865,7 @@ def register(*, storage_dir=None):
         for cls in (draft_class, palette_class, *_CLASSES):
             bpy.utils.register_class(cls)
             _registered_classes.append(cls)
+        theme_manager.register()
         _install_ui_hooks()
         bpy.types.WindowManager.theme_studio_ui = PointerProperty(type=THEME_STUDIO_PG_state, options={"SKIP_SAVE"})
         bpy.types.WindowManager.theme_studio_draft = PointerProperty(type=draft_class, options={"SKIP_SAVE"})
@@ -3595,6 +4883,7 @@ def register(*, storage_dir=None):
     except Exception:
         if _ui_hooks_registered:
             _remove_ui_hooks()
+        theme_manager.unregister()
         for name in ("theme_studio_palette", "theme_studio_draft", "theme_studio_ui"):
             if hasattr(bpy.types.WindowManager, name):
                 delattr(bpy.types.WindowManager, name)
@@ -3602,6 +4891,9 @@ def register(*, storage_dir=None):
             bpy.utils.unregister_class(cls)
         _registered_classes.clear()
         _palette_map = _detail_map = _detail_items = ()
+        _contrast_cache = None
+        _control_shading_paths = {}
+        _effect_groups = ()
         _palette_keys = {}
         _detail_context_items = ()
         _detail_context_labels = {}
@@ -3610,15 +4902,17 @@ def register(*, storage_dir=None):
 
 
 def unregister():
-    global _registry, _storage_override, _palette_map, _detail_map, _palette_keys, _detail_items, _detail_context_items, _detail_context_labels, _recovery_path, _recovery_document, _recovery_plan, _recovery_blocked, _recovery_records, _recovery_filenames, _recovery_error, _recovery_detail, _recovery_progress, _ui_hooks_registered, _picker_generation, _session_theme_path, _theme_result
+    global _registry, _storage_override, _palette_map, _contrast_cache, _detail_map, _palette_keys, _detail_items, _detail_context_items, _detail_context_labels, _control_shading_paths, _effect_groups, _recovery_path, _recovery_document, _recovery_plan, _recovery_blocked, _recovery_records, _recovery_filenames, _recovery_error, _recovery_detail, _recovery_progress, _ui_hooks_registered, _picker_generation, _session_theme_path, _theme_result
     # Failure deliberately leaves all registered UI and handlers intact.
     _picker_generation += 1
     _cancel_for_lifecycle(iface("Add-on disabled"))
     _clear_native_save_plans()
     _native_theme_library_associations.clear()
     _discard_colors()
+    _contrast_cache = None
     if _ui_hooks_registered:
         _remove_ui_hooks()
+    theme_manager.unregister()
     if _load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_load_pre)
     for name in ("theme_studio_palette", "theme_studio_draft", "theme_studio_ui"):
@@ -3636,6 +4930,9 @@ def unregister():
     _reset_theme_status()
     _recovery_decisions.clear()
     _palette_map = _detail_map = _detail_items = ()
+    _contrast_cache = None
+    _control_shading_paths = {}
+    _effect_groups = ()
     _palette_keys = {}
     _detail_context_items = ()
     _detail_context_labels = {}

@@ -46,10 +46,18 @@ _VIEWPORT_GROUPS = (
     ("headers", "Headers and text", ("surfaces.headers", "text.editor", "text.titles",
                                     "text.headers", "text.header_highlights")),
     ("selection", "Selection and modes", ("states.object_selection", "states.mesh_selection",
-                                              "symbols.face_orientation", "symbols.mesh_attributes")),
+                                           "symbols.face_orientation", "symbols.mesh_attributes")),
     ("guides", "Guides and grids", ("guides.viewport_grid", "guides.viewport_clipping",
                                     "guides.mesh_topology", "guides.mesh_markers")),
 )
+_EDIT_MODE_FIELDS = {
+    "faces": ("view_3d.face", "view_3d.face_select", "view_3d.face_mode_select"),
+    "edges": ("view_3d.edge_select", "view_3d.edge_width", "view_3d.edge_mode_select"),
+    "vertices": ("view_3d.vertex", "view_3d.vertex_select", "view_3d.vertex_size"),
+    "active": ("view_3d.editmesh_active",),
+    "wireframes": ("view_3d.wire", "view_3d.wire_edit"),
+    "orientation": ("view_3d.face_front", "view_3d.face_back"),
+}
 
 
 _DETAIL_LABELS = {
@@ -126,6 +134,49 @@ def roundness_paths(registry):
                  if path.startswith(_PREFIX + "user_interface.wcol_") and path.endswith(".roundness"))
 
 
+def control_shading_paths(registry, attribute):
+    if attribute not in {"show_shaded", "shadetop", "shadedown"}:
+        raise ValueError("Unsupported control shading field")
+    suffix = "." + attribute
+    return tuple(path for path in registry.editable_paths
+                 if path.startswith(_PREFIX + "user_interface.wcol_") and path.endswith(suffix))
+
+
+def global_effect_groups(registry):
+    editable = registry.editable_paths
+    groups = (
+        ("shape", "Shape", ("user_interface.panel_roundness",)),
+        ("control_shading", "Control Shading", ()),
+        ("shadows", "Shadows", (
+            "user_interface.menu_shadow_fac", "user_interface.menu_shadow_width",
+            "user_interface.widget_emboss",
+            *(f"preferences.ui_styles[0].{style}.{field}"
+              for style in ("panel_title", "widget", "tooltip")
+              for field in ("shadow", "shadow_offset_x", "shadow_offset_y",
+                            "shadow_alpha", "shadow_value")),
+        )),
+        ("icons", "Icons", (
+            "user_interface.icon_alpha", "user_interface.icon_saturation",
+            "user_interface.icon_border_intensity",
+        )),
+        ("text", "Text", (
+            *(f"preferences.ui_styles[0].{style}.{field}"
+              for style in ("panel_title", "widget", "tooltip")
+              for field in ("points", "character_weight")),
+        )),
+        ("state_blending", "State Blending", ("user_interface.wcol_state.blend",)),
+        ("transparency_checker", "Transparency Checker", (
+            "user_interface.transparent_checker_size",
+        )),
+    )
+    return tuple({"id": key, "label": label,
+                  "paths": tuple(path if path.startswith("preferences.ui_styles[0].") else _PREFIX + path
+                                 for path in paths
+                                 if (path if path.startswith("preferences.ui_styles[0].")
+                                     else _PREFIX + path) in editable)}
+                 for key, label, paths in groups)
+
+
 def viewport_background_paths(registry, mode):
     base = _PREFIX + "view_3d.space.gradients."
     enum_path = base + "background_type"
@@ -138,6 +189,16 @@ def viewport_background_paths(registry, mode):
     else:
         colors = ()
     return (enum_path, *(path for path in colors if path in registry.editable_paths))
+
+
+def viewport_edit_mode_fields(registry):
+    """Return approved Edit Mode paths available in this catalog."""
+    editable = registry.editable_paths
+    return {
+        key: tuple(_PREFIX + suffix for suffix in suffixes
+                   if _PREFIX + suffix in editable)
+        for key, suffixes in _EDIT_MODE_FIELDS.items()
+    }
 
 
 def _validate_rgb(rgb):

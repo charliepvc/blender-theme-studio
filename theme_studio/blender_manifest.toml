@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "theme_studio"
+version = "0.6.0"
+name = "Theme Studio"
+tagline = "Customize Blender themes with reversible edits"
+maintainer = "Theme Studio"
+type = "add-on"
+blender_version_min = "5.2.1"
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 Andreas Dittes"]
+
+[permissions]
+files = "Read and write theme and recovery files"
